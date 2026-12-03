@@ -1,14 +1,18 @@
 import { useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Boxes, Lock, Plus, ShieldAlert, Split, Trash2, Unlock } from 'lucide-react'
+import { Boxes, Check, Lock, MessageSquare, Plus, ShieldAlert, Sparkles, Split, Trash2, Unlock } from 'lucide-react'
 import {
   addShipmentPiece,
+  applyRecommendation,
   getAuditLogs,
+  getContacts,
+  getRecommendations,
   getShipment,
   hardHoldShipment,
   releaseHoldShipment,
   removeShipmentPiece,
+  simulateContact,
   splitDispatchShipment,
   transitionShipmentState,
   updateExpectedBoxes,
@@ -37,15 +41,56 @@ export default function ShipmentDetailPage() {
     queryFn: () => getAuditLogs({ shipment_id: id, limit: 50 }),
     enabled: Boolean(id),
   })
+  const recQ = useQuery({
+    queryKey: ['recommendations', 'detail', id],
+    queryFn: () => getRecommendations({ shipment_id: id, status: 'pending', auto_generate: true }),
+    enabled: Boolean(id),
+  })
+  const contactQ = useQuery({
+    queryKey: ['contacts', 'detail', id],
+    queryFn: () => getContacts({ shipment_id: id, limit: 20 }),
+    enabled: Boolean(id),
+  })
 
   const refreshAll = () => {
     qc.invalidateQueries({ queryKey: ['shipment', id] })
     qc.invalidateQueries({ queryKey: ['auditLogs'] })
+    qc.invalidateQueries({ queryKey: ['recommendations'] })
+    qc.invalidateQueries({ queryKey: ['contacts'] })
+    qc.invalidateQueries({ queryKey: ['analyticsOverview'] })
     qc.invalidateQueries({ queryKey: ['shipments'] })
     qc.invalidateQueries({ queryKey: ['batches'] })
     qc.invalidateQueries({ queryKey: ['batchDetail'] })
     qc.invalidateQueries({ queryKey: ['summary'] })
   }
+
+  const applyRecMut = useMutation({
+    mutationFn: (recId: string) => applyRecommendation(recId, { actor }),
+    onSuccess: (res) => {
+      refreshAll()
+      pushToast({
+        tone: 'success',
+        title: 'AI Recommendation Applied',
+        detail: `State updated to ${res.lifecycle_state}`,
+      })
+    },
+    onError: (err: Error) =>
+      pushToast({ tone: 'error', title: 'Could not apply AI recommendation', detail: err.message }),
+  })
+
+  const simContactMut = useMutation({
+    mutationFn: (channel: string) => simulateContact({ shipment_id: id, channel, actor }),
+    onSuccess: (c) => {
+      refreshAll()
+      pushToast({
+        tone: c.response === 'confirmed' ? 'success' : c.response === 'declined_early' ? 'warn' : 'info',
+        title: `${c.channel.toUpperCase()} → ${c.response.toUpperCase()}`,
+        detail: `Resulting state: ${c.lifecycle_state}`,
+      })
+    },
+    onError: (err: Error) =>
+      pushToast({ tone: 'error', title: 'Outreach simulation failed', detail: err.message }),
+  })
 
   const addPieceMut = useMutation({
     mutationFn: () =>
@@ -451,6 +496,87 @@ export default function ShipmentDetailPage() {
                   <ShieldAlert size={13} /> Split dispatch activates when a multi-piece load has partial scans (1 to{' '}
                   {Math.max(1, s.pieces_expected - 1)} boxes).
                 </p>
+              )}
+            </div>
+          </section>
+
+          <section className="details">
+            <div className="panel">
+              <div className="inspector-card-head">
+                <small>PHASE 3 · AI DECISION ENGINE</small>
+                <Sparkles size={14} />
+              </div>
+              {recQ.data?.[0] ? (
+                <div className="stack">
+                  <div className="inspector-status-row">
+                    <span className="mono-chip">{recQ.data[0].action}</span>
+                    <span className="good">Readiness {recQ.data[0].readiness_score}/100</span>
+                    <span className="state">
+                      ML {Math.round((recQ.data[0].predicted_probability ?? 0) * 100)}%
+                    </span>
+                    <span className="age mid">{recQ.data[0].urgency.toUpperCase()}</span>
+                  </div>
+                  <div className="pills">
+                    {recQ.data[0].reason_codes.map((code) => (
+                      <span key={code} className="mono-chip">
+                        {code}
+                      </span>
+                    ))}
+                  </div>
+                  {!isTerminal && (
+                    <div className="row-actions">
+                      <button
+                        type="button"
+                        className="btn xs primary"
+                        onClick={() => applyRecMut.mutate(recQ.data![0].recommendation_id)}
+                        disabled={applyRecMut.isPending}
+                      >
+                        <Check size={12} /> Accept &amp; Apply {recQ.data[0].action}
+                      </button>
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <p className="muted-note">No pending AI recommendation for this load.</p>
+              )}
+            </div>
+
+            <div className="panel">
+              <div className="inspector-card-head">
+                <small>CUSTOMER CONTACT SIMULATOR &amp; LOG</small>
+                <MessageSquare size={14} />
+              </div>
+              {!isTerminal && (
+                <div className="pills">
+                  {(['whatsapp', 'ivr', 'sms'] as const).map((ch) => (
+                    <button
+                      key={ch}
+                      type="button"
+                      className="btn xs"
+                      onClick={() => simContactMut.mutate(ch)}
+                      disabled={simContactMut.isPending}
+                    >
+                      <MessageSquare size={12} /> Simulate {ch.toUpperCase()}
+                    </button>
+                  ))}
+                </div>
+              )}
+              {(contactQ.data ?? []).length === 0 ? (
+                <p className="muted-note">No customer outreach logged for this load yet.</p>
+              ) : (
+                <div className="audit-mini-list mt-sm">
+                  {(contactQ.data ?? []).slice(0, 5).map((c) => (
+                    <div key={c.contact_id} className="audit-mini-item">
+                      <b>
+                        {c.channel.toUpperCase()} · {c.response.toUpperCase()}
+                      </b>
+                      <small>
+                        {c.contact_time.replace('T', ' ')}
+                        {c.requested_date ? ` · Requested ${c.requested_date}` : ''}
+                      </small>
+                    </div>
+                  ))}
+                </div>
               )}
             </div>
           </section>

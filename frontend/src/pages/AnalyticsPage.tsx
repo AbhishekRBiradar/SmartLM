@@ -343,6 +343,69 @@ export default function AnalyticsPage() {
         </div>
       </div>
 
+      <div className="split">
+        <div className="panel">
+          <div className="inspector-card-head">
+            <small>HISTORICAL DELIVERY SUCCESS BY PINCODE</small>
+            <span className="mono">{(model?.pincode_stats ?? []).length} ZONES</span>
+          </div>
+          <div className="chart-wrap">
+            <ResponsiveContainer width="100%" height={165}>
+              <BarChart
+                data={model?.pincode_stats ?? []}
+                margin={{ top: 8, right: 10, left: -20, bottom: 0 }}
+              >
+                <XAxis
+                  dataKey="pincode"
+                  tick={{ fill: '#8f9286', fontSize: 11, fontFamily: 'DM Mono' }}
+                  axisLine={false}
+                  tickLine={false}
+                />
+                <YAxis
+                  domain={[0, 100]}
+                  tick={{ fill: '#8f9286', fontSize: 11, fontFamily: 'DM Mono' }}
+                  axisLine={false}
+                  tickLine={false}
+                />
+                <Tooltip
+                  cursor={{ fill: 'rgba(255,255,255,0.03)' }}
+                  content={<SimpleTooltip suffix="%" />}
+                />
+                <Bar dataKey="success_rate" fill="#6eb5d0" radius={[5, 5, 0, 0]} maxBarSize={32} />
+              </BarChart>
+            </ResponsiveContainer>
+          </div>
+        </div>
+
+        <div className="panel">
+          <div className="inspector-card-head">
+            <small>PROBABILITY CALIBRATION (PREDICTED VS ACTUAL)</small>
+            <span className="mono">Brier {model?.brier_score ?? '—'}</span>
+          </div>
+          {(model?.calibration ?? []).length === 0 ? (
+            <p className="muted-note">Calibration curve populates after ≥ 25 historical attempts.</p>
+          ) : (
+            <div className="feature-list">
+              {(model?.calibration ?? []).map((bin) => (
+                <div key={bin.bucket} className="feature-row">
+                  <div className="feature-head">
+                    <span className="mono">
+                      {bin.bucket} ({bin.count} samples)
+                    </span>
+                    <b className="mono">
+                      Pred {bin.predicted_pct}% · Actual {bin.actual_pct}%
+                    </b>
+                  </div>
+                  <div className="bar">
+                    <i style={{ width: `${bin.actual_pct}%`, background: '#00aebb' }} />
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+
       <section>
         <div className="sectionhead">
           <div>
