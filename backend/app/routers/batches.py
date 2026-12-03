@@ -1,7 +1,8 @@
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException
+from fastapi.responses import Response
 from sqlalchemy.orm import Session
 from app.database import get_db
-from app.models import DispatchBatch
+from app.models import DispatchBatch, User
 from app.schemas import (
     AssignShipmentsRequest,
     BatchDetailOut,
@@ -11,7 +12,9 @@ from app.schemas import (
     CreateBatchRequest,
     ResolveAnomalyRequest,
     ScanBarcodeRequest,
+    UpdateBatchManifestRequest,
 )
+from app.services.auth import get_current_user, require_roles
 from app.services.dispatch import (
     assign_shipments_to_batch,
     close_batch,
@@ -20,6 +23,11 @@ from app.services.dispatch import (
     remove_shipment_from_batch,
     resolve_scan_anomaly,
     scan_barcode_in_batch,
+    update_batch_manifest,
+)
+from app.services.pdf_export import (
+    generate_batch_labels_pdf,
+    generate_batch_manifest_pdf,
 )
 
 router = APIRouter(prefix="/batches", tags=["batches"])
@@ -44,6 +52,8 @@ def _serialize_summary(report: dict) -> dict:
         "closed_at": b.closed_at,
         "override_reason": b.override_reason,
         "override_by": b.override_by,
+        "default_rider_id": b.default_rider_id,
+        "bag_seal_no": b.bag_seal_no,
         "shipment_count": len(report["shipments"]),
         "total_expected_pieces": report["total_expected_pieces"],
         "total_scanned_pieces": report["total_scanned_pieces"],
@@ -72,12 +82,16 @@ def _serialize_detail(report: dict) -> dict:
                 "customer_name": s.customer.name,
                 "pincode": s.customer.pincode,
                 "payment_mode": s.payment_mode,
+                "cod_amount": s.cod_amount,
+                "order_value": s.order_value,
                 "lifecycle_state": s.lifecycle_state,
                 "pieces_scanned": scanned,
                 "pieces_expected": s.expected_box_count,
                 "missing_barcodes": missing,
                 "split_authorized": bool(s.split_authorized),
                 "split_reason": s.split_reason,
+                "assigned_rider": s.assigned_rider,
+                "bag_seal_no": s.bag_seal_no or ((s.external_payload or {}).get("Bag seal no") if isinstance(s.external_payload, dict) else None),
                 "pieces": ordered_pieces,
             }
         )
@@ -96,7 +110,10 @@ def _serialize_detail(report: dict) -> dict:
 
 
 @router.get("", response_model=list[BatchSummaryOut])
-def list_batches(db: Session = Depends(get_db)):
+def list_batches(
+    _: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
     batches = (
         db.query(DispatchBatch)
         .order_by(DispatchBatch.dispatch_date.desc(), DispatchBatch.batch_id.desc())
@@ -106,21 +123,50 @@ def list_batches(db: Session = Depends(get_db)):
 
 
 @router.post("", response_model=BatchDetailOut, status_code=201)
-def create_dispatch_batch(payload: CreateBatchRequest, db: Session = Depends(get_db)):
+def create_dispatch_batch(
+    payload: CreateBatchRequest,
+    current_user: User = Depends(require_roles("supervisor", "admin")),
+    db: Session = Depends(get_db),
+):
     batch = create_batch(
         db,
         batch_id=payload.batch_id,
         hub_id=payload.hub_id,
         dispatch_date=payload.dispatch_date,
         cut_off_time=payload.cut_off_time,
-        actor=payload.actor,
+        default_rider_id=payload.default_rider_id,
+        bag_seal_no=payload.bag_seal_no,
+        actor=current_user.username,
     )
     return _serialize_detail(evaluate_batch_validation(db, batch))
 
 
 @router.get("/{batch_id}", response_model=BatchDetailOut)
-def get_batch_detail(batch_id: str, db: Session = Depends(get_db)):
+def get_batch_detail(
+    batch_id: str,
+    _: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
     batch = _load_batch_or_404(db, batch_id)
+    return _serialize_detail(evaluate_batch_validation(db, batch))
+
+
+@router.patch("/{batch_id}/manifest", response_model=BatchDetailOut)
+def patch_batch_manifest(
+    batch_id: str,
+    payload: UpdateBatchManifestRequest,
+    current_user: User = Depends(require_roles("supervisor", "admin")),
+    db: Session = Depends(get_db),
+):
+    batch = _load_batch_or_404(db, batch_id)
+    update_batch_manifest(
+        db,
+        batch,
+        default_rider_id=payload.default_rider_id,
+        bag_seal_no=payload.bag_seal_no,
+        shipment_updates=[u.model_dump() for u in payload.shipment_updates],
+        actor=current_user.username,
+    )
     return _serialize_detail(evaluate_batch_validation(db, batch))
 
 
@@ -128,10 +174,11 @@ def get_batch_detail(batch_id: str, db: Session = Depends(get_db)):
 def assign_batch_shipments(
     batch_id: str,
     payload: AssignShipmentsRequest,
+    current_user: User = Depends(require_roles("supervisor", "admin")),
     db: Session = Depends(get_db),
 ):
     batch = _load_batch_or_404(db, batch_id)
-    assign_shipments_to_batch(db, batch, payload.shipment_ids, actor=payload.actor)
+    assign_shipments_to_batch(db, batch, payload.shipment_ids, actor=current_user.username)
     return _serialize_detail(evaluate_batch_validation(db, batch))
 
 
@@ -139,11 +186,11 @@ def assign_batch_shipments(
 def unassign_batch_shipment(
     batch_id: str,
     shipment_id: str,
-    actor: str = Query(default="supervisor"),
+    current_user: User = Depends(require_roles("supervisor", "admin")),
     db: Session = Depends(get_db),
 ):
     batch = _load_batch_or_404(db, batch_id)
-    remove_shipment_from_batch(db, batch, shipment_id, actor=actor)
+    remove_shipment_from_batch(db, batch, shipment_id, actor=current_user.username)
     return _serialize_detail(evaluate_batch_validation(db, batch))
 
 
@@ -151,10 +198,11 @@ def unassign_batch_shipment(
 def scan_batch_barcode(
     batch_id: str,
     payload: ScanBarcodeRequest,
+    current_user: User = Depends(require_roles("scanner", "supervisor", "admin")),
     db: Session = Depends(get_db),
 ):
     batch = _load_batch_or_404(db, batch_id)
-    return scan_barcode_in_batch(db, batch, barcode=payload.barcode, actor=payload.actor)
+    return scan_barcode_in_batch(db, batch, barcode=payload.barcode, actor=current_user.username)
 
 
 @router.post("/{batch_id}/scans/{scan_id}/resolve", response_model=BoxScanOut)
@@ -162,20 +210,21 @@ def resolve_batch_scan_anomaly(
     batch_id: str,
     scan_id: str,
     payload: ResolveAnomalyRequest,
+    current_user: User = Depends(require_roles("supervisor", "admin")),
     db: Session = Depends(get_db),
 ):
     batch = _load_batch_or_404(db, batch_id)
-    return resolve_scan_anomaly(db, batch, scan_id, actor=payload.actor, reason=payload.reason)
+    return resolve_scan_anomaly(db, batch, scan_id, actor=current_user.username, reason=payload.reason)
 
 
 @router.post("/{batch_id}/validate", response_model=BatchDetailOut)
 def validate_dispatch_batch(
     batch_id: str,
-    actor: str = Query(default="supervisor"),
+    current_user: User = Depends(require_roles("supervisor", "admin")),
     db: Session = Depends(get_db),
 ):
     batch = _load_batch_or_404(db, batch_id)
-    report = evaluate_batch_validation(db, batch, mutate_states=True, actor=actor)
+    evaluate_batch_validation(db, batch, mutate_states=True, actor=current_user.username)
     db.commit()
     return _serialize_detail(evaluate_batch_validation(db, batch))
 
@@ -184,14 +233,43 @@ def validate_dispatch_batch(
 def close_dispatch_batch(
     batch_id: str,
     payload: CloseBatchRequest,
+    current_user: User = Depends(require_roles("supervisor", "admin")),
     db: Session = Depends(get_db),
 ):
     batch = _load_batch_or_404(db, batch_id)
     report = close_batch(
         db,
         batch,
-        actor=payload.actor,
+        actor=current_user.username,
         override_reason=payload.override_reason,
         force_override=payload.force_override,
     )
     return _serialize_detail(report)
+
+
+@router.get("/{batch_id}/manifest.pdf")
+def export_batch_manifest_pdf(
+    batch_id: str,
+    _: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    pdf_bytes, filename = generate_batch_manifest_pdf(db, batch_id)
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@router.get("/{batch_id}/labels.pdf")
+def export_batch_labels_pdf(
+    batch_id: str,
+    _: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    pdf_bytes, filename = generate_batch_labels_pdf(db, batch_id)
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )

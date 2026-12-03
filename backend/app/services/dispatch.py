@@ -28,6 +28,8 @@ def create_batch(
     hub_id: str | None = None,
     dispatch_date: date | None = None,
     cut_off_time: str = "09:00",
+    default_rider_id: str | None = None,
+    bag_seal_no: str | None = None,
     actor: str = "supervisor",
 ) -> DispatchBatch:
     """Create an open dispatch batch for operational validation."""
@@ -47,6 +49,8 @@ def create_batch(
         cut_off_time=cut_off_time.strip() or "09:00",
         status="open",
         validation_status="pending",
+        default_rider_id=(default_rider_id or "").strip().upper() or None,
+        bag_seal_no=(bag_seal_no or "").strip().upper() or None,
     )
     db.add(batch)
     db.flush()
@@ -94,6 +98,10 @@ def assign_shipments_to_batch(
             continue
 
         s.dispatch_batch_id = batch.batch_id
+        if batch.default_rider_id and not s.assigned_rider:
+            s.assigned_rider = batch.default_rider_id
+        if batch.bag_seal_no and not s.bag_seal_no:
+            s.bag_seal_no = batch.bag_seal_no
         assigned.append(s.shipment_id)
         record_audit(
             db,
@@ -106,6 +114,61 @@ def assign_shipments_to_batch(
 
     db.commit()
     return assigned
+
+
+def update_batch_manifest(
+    db: Session,
+    batch: DispatchBatch,
+    *,
+    default_rider_id: str | None = None,
+    bag_seal_no: str | None = None,
+    shipment_updates: list[dict] | None = None,
+    actor: str = "supervisor",
+) -> DispatchBatch:
+    """Update rider and Bag seal no metadata on a batch and its assigned shipments."""
+    if default_rider_id is not None:
+        batch.default_rider_id = default_rider_id.strip().upper() or None
+    if bag_seal_no is not None:
+        batch.bag_seal_no = bag_seal_no.strip().upper() or None
+
+    assigned_shipments = (
+        db.query(Shipment).filter(Shipment.dispatch_batch_id == batch.batch_id).all()
+    )
+    by_id = {s.shipment_id: s for s in assigned_shipments}
+
+    if shipment_updates:
+        for upd in shipment_updates:
+            s = by_id.get(upd["shipment_id"])
+            if not s:
+                raise HTTPException(
+                    status_code=404,
+                    detail=f"Shipment '{upd['shipment_id']}' is not assigned to batch {batch.batch_id}",
+                )
+            if "assigned_rider" in upd:
+                s.assigned_rider = (upd["assigned_rider"] or "").strip().upper() or None
+            if "bag_seal_no" in upd:
+                s.bag_seal_no = (upd["bag_seal_no"] or "").strip().upper() or None
+    else:
+        for s in assigned_shipments:
+            if batch.default_rider_id and not s.assigned_rider:
+                s.assigned_rider = batch.default_rider_id
+            if batch.bag_seal_no and not s.bag_seal_no:
+                s.bag_seal_no = batch.bag_seal_no
+
+    record_audit(
+        db,
+        actor=actor,
+        supervisor_action="BATCH_MANIFEST_UPDATED",
+        batch_id=batch.batch_id,
+        details={
+            "default_rider_id": batch.default_rider_id,
+            "bag_seal_no": batch.bag_seal_no,
+            "updated_shipments": len(shipment_updates or []),
+        },
+    )
+    db.commit()
+    db.refresh(batch)
+    return batch
 
 
 def remove_shipment_from_batch(

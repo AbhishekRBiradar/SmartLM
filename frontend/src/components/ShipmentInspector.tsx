@@ -7,6 +7,7 @@ import {
   Check,
   Lock,
   MessageSquare,
+  Printer,
   ShieldAlert,
   Sparkles,
   Split,
@@ -15,15 +16,18 @@ import {
 } from 'lucide-react'
 import {
   applyRecommendation,
+  downloadAuthenticatedFile,
   getAuditLogs,
   getRecommendations,
   getShipment,
+  getShipmentLabelPdfPath,
   hardHoldShipment,
   releaseHoldShipment,
   simulateContact,
   splitDispatchShipment,
   transitionShipmentState,
 } from '../api'
+import { useAuth } from './AuthContext'
 import { useToast } from './ToastContext'
 
 export function stateBadgeClass(state: string): string {
@@ -44,7 +48,7 @@ export function ShipmentInspector({
 }) {
   const qc = useQueryClient()
   const { pushToast } = useToast()
-  const [actor, setActor] = useState('supervisor.ops')
+  const { user, canSupervise } = useAuth()
   const [reason, setReason] = useState('')
   const [holdDays, setHoldDays] = useState(2)
 
@@ -79,7 +83,7 @@ export function ShipmentInspector({
   }
 
   const applyRecMut = useMutation({
-    mutationFn: (recId: string) => applyRecommendation(recId, { actor }),
+    mutationFn: (recId: string) => applyRecommendation(recId, {}),
     onSuccess: (res) => {
       invalidate()
       pushToast({
@@ -94,7 +98,7 @@ export function ShipmentInspector({
 
   const contactMut = useMutation({
     mutationFn: (channel: string) =>
-      simulateContact({ shipment_id: shipmentId!, channel, actor }),
+      simulateContact({ shipment_id: shipmentId!, channel }),
     onSuccess: (c) => {
       invalidate()
       pushToast({
@@ -111,7 +115,6 @@ export function ShipmentInspector({
     mutationFn: (targetState: string) =>
       transitionShipmentState(shipmentId!, {
         target_state: targetState,
-        actor,
         reason: reason.trim() || undefined,
       }),
     onSuccess: (updated) => {
@@ -120,7 +123,7 @@ export function ShipmentInspector({
       pushToast({
         tone: 'info',
         title: `${updated.master_awb} → ${updated.lifecycle_state}`,
-        detail: `State updated by ${actor}`,
+        detail: `State updated by ${user?.username ?? 'operator'}`,
       })
     },
     onError: (err: Error) => {
@@ -131,7 +134,6 @@ export function ShipmentInspector({
   const holdMut = useMutation({
     mutationFn: () =>
       hardHoldShipment(shipmentId!, {
-        actor,
         reason: reason.trim() || 'Operational hold from command inspector',
         hold_days: holdDays,
       }),
@@ -152,7 +154,6 @@ export function ShipmentInspector({
   const releaseMut = useMutation({
     mutationFn: () =>
       releaseHoldShipment(shipmentId!, {
-        actor,
         reason: reason.trim() || 'Hold cleared by supervisor',
         target_state: 'AT_HUB',
       }),
@@ -173,7 +174,6 @@ export function ShipmentInspector({
   const splitMut = useMutation({
     mutationFn: () =>
       splitDispatchShipment(shipmentId!, {
-        actor,
         override_reason: reason.trim(),
       }),
     onSuccess: (updated) => {
@@ -320,7 +320,7 @@ export function ShipmentInspector({
             </div>
           </div>
 
-          {!isTerminal && (
+          {canSupervise && !isTerminal && (
             <div className="inspector-card">
               <div className="inspector-card-head">
                 <small>AI DECISION &amp; CUSTOMER SIM</small>
@@ -370,16 +370,13 @@ export function ShipmentInspector({
             </div>
           )}
 
-          {!isTerminal && (
+          {canSupervise && !isTerminal && (
             <div className="inspector-card">
-              <small>QUICK OPERATIONAL CONTROLS</small>
+              <div className="inspector-card-head">
+                <small>QUICK OPERATIONAL CONTROLS</small>
+                <span className="mono-chip">{user?.username}</span>
+              </div>
               <div className="stack">
-                <input
-                  className="input-sm"
-                  value={actor}
-                  onChange={(e) => setActor(e.target.value)}
-                  placeholder="Supervisor actor"
-                />
                 <input
                   className="input-sm"
                   value={reason}
@@ -482,9 +479,25 @@ export function ShipmentInspector({
             )}
           </div>
 
-          <Link className="btn primary full-width" to={`/shipments/${s.shipment_id}`}>
-            Open Full Shipment &amp; Piece Console <ArrowUpRight size={14} />
-          </Link>
+          <div className="stack">
+            <button
+              type="button"
+              className="btn full-width"
+              onClick={() =>
+                void downloadAuthenticatedFile(
+                  getShipmentLabelPdfPath(s.shipment_id),
+                  `smartlm_${s.master_awb.toLowerCase()}_labels.pdf`
+                ).catch((err: Error) =>
+                  pushToast({ tone: 'error', title: 'Label export failed', detail: err.message })
+                )
+              }
+            >
+              <Printer size={14} /> Print 4x6 Parcel Labels (PDF)
+            </button>
+            <Link className="btn primary full-width" to={`/shipments/${s.shipment_id}`}>
+              Open Full Shipment &amp; Piece Console <ArrowUpRight size={14} />
+            </Link>
+          </div>
         </div>
       )}
     </aside>

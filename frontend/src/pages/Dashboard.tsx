@@ -40,7 +40,7 @@ export function Metric({
   label: string
   value: React.ReactNode
   note: string
-  icon: React.ComponentType<{ size?: number }>
+  icon: React.ComponentType<{ size?: number | string }>
   tone?: string
   onClick?: () => void
   active?: boolean

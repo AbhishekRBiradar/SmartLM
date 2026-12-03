@@ -42,6 +42,11 @@ def client(tmp_path):
 
     app.dependency_overrides[get_db] = override_get_db
     with TestClient(app) as tc:
+        tok = tc.post(
+            "/auth/login",
+            json={"username": "admin.ops", "password": "admin123"},
+        ).json()["access_token"]
+        tc.headers.update({"Authorization": f"Bearer {tok}"})
         yield tc
     app.dependency_overrides.clear()
     test_engine.dispose()

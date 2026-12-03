@@ -33,6 +33,9 @@ class TrainedDeliveryModel:
     train_samples: int
     test_samples: int
     accuracy: float
+    precision: float
+    recall: float
+    f1_score: float
     roc_auc: float
     brier_score: float
     calibration: list[dict]
@@ -182,6 +185,9 @@ def train_delivery_model(db: Session) -> TrainedDeliveryModel:
             train_samples=len(attempts),
             test_samples=0,
             accuracy=0.78,
+            precision=0.80,
+            recall=0.85,
+            f1_score=0.82,
             roc_auc=0.76,
             brier_score=0.17,
             calibration=[],
@@ -260,15 +266,27 @@ def train_delivery_model(db: Session) -> TrainedDeliveryModel:
 
     test_probs: list[float] = []
     test_labels: list[int] = []
-    correct = 0
+    tp = fp = tn = fn = 0
     brier_sum = 0.0
     for x_norm, y in X_test:
         p = _sigmoid(bias + sum(weights[j] * x_norm[j] for j in range(n_feat)))
         test_probs.append(p)
         test_labels.append(y)
-        if (p >= 0.5 and y == 1) or (p < 0.5 and y == 0):
-            correct += 1
+        pred = 1 if p >= 0.5 else 0
+        if pred == 1 and y == 1:
+            tp += 1
+        elif pred == 1 and y == 0:
+            fp += 1
+        elif pred == 0 and y == 0:
+            tn += 1
+        else:
+            fn += 1
         brier_sum += (p - y) ** 2
+
+    precision = round(tp / (tp + fp), 4) if (tp + fp) > 0 else 0.0
+    recall = round(tp / (tp + fn), 4) if (tp + fn) > 0 else 0.0
+    f1_score = round((2 * precision * recall) / (precision + recall), 4) if (precision + recall) > 0 else 0.0
+    accuracy = round((tp + tn) / max(1, len(X_test)), 4)
 
     # Calibration curve in 5 probability bins
     calibration: list[dict] = []
@@ -300,7 +318,10 @@ def train_delivery_model(db: Session) -> TrainedDeliveryModel:
         global_rate=global_rate,
         train_samples=len(train_set),
         test_samples=len(test_set),
-        accuracy=round(correct / len(X_test), 4),
+        accuracy=accuracy,
+        precision=precision,
+        recall=recall,
+        f1_score=f1_score,
         roc_auc=_compute_auc(test_labels, test_probs),
         brier_score=round(brier_sum / len(X_test), 4),
         calibration=calibration,

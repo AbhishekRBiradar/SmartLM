@@ -41,6 +41,7 @@ import {
   simulateBatchContacts,
 } from '../api'
 import { AnimatedNumber } from '../components/AnimatedNumber'
+import { useAuth } from '../components/AuthContext'
 import { stateBadgeClass } from '../components/ShipmentInspector'
 import { useTheme } from '../components/ThemeContext'
 import { useToast } from '../components/ToastContext'
@@ -56,6 +57,7 @@ const ACTION_FILTERS = [
   'HOLD_EARLY',
   'CONFIRM_CUSTOMER',
   'RESOLVE_PIECES',
+  'INSPECT_DAMAGE',
   'ESCALATE_AGING',
 ]
 
@@ -120,10 +122,11 @@ export default function AnalyticsPage() {
   const qc = useQueryClient()
   const { pushToast } = useToast()
   const { theme } = useTheme()
+  const { user, canSupervise, isAdmin } = useAuth()
   const tickColor = theme === 'light' ? '#5d645a' : '#93978c'
 
   const [activeTab, setActiveTab] = useState<IntelTab>('ML_DECISION')
-  const [actor, setActor] = useState('supervisor.ops')
+  const [scoreMode, setScoreMode] = useState<'hybrid' | 'rule'>('hybrid')
   const [channel, setChannel] = useState('whatsapp')
   const [actionFilter, setActionFilter] = useState('ALL')
   const [agingTierFilter, setAgingTierFilter] = useState('')
@@ -189,13 +192,13 @@ export default function AnalyticsPage() {
   }
 
   const genMut = useMutation({
-    mutationFn: () => generateRecommendations(actor),
+    mutationFn: () => generateRecommendations({ mode: scoreMode }),
     onSuccess: (recs) => {
       refreshAll()
       pushToast({
         tone: 'success',
-        title: 'Decision Engine Completed',
-        detail: `Scored ${recs.length} active hub load(s) with Hybrid ML + Aging Rules`,
+        title: `Decision Engine (${scoreMode.toUpperCase()}) Completed`,
+        detail: `Scored ${recs.length} active hub load(s)`,
       })
     },
     onError: (e: Error) =>
@@ -217,7 +220,7 @@ export default function AnalyticsPage() {
   })
 
   const simBatchMut = useMutation({
-    mutationFn: () => simulateBatchContacts({ channel, actor, limit: 12 }),
+    mutationFn: () => simulateBatchContacts({ channel, limit: 12 }),
     onSuccess: (items) => {
       refreshAll()
       pushToast({
@@ -241,7 +244,6 @@ export default function AnalyticsPage() {
       reason?: string
     }) =>
       applyRecommendation(recId, {
-        actor,
         override_action: overrideAct,
         override_reason: reason,
       }),
@@ -268,7 +270,6 @@ export default function AnalyticsPage() {
         damage_flags: cvFlags,
         simulated_condition: cvFlags.length === 0 ? cvSimCondition : undefined,
         auto_hold_if_damaged: cvAutoHold,
-        actor,
       }),
     onSuccess: (res) => {
       refreshAll()
@@ -302,6 +303,8 @@ export default function AnalyticsPage() {
   const agingData = agingQ.data
   const advData = advancedQ.data
   const model = overview?.model
+  const rtoModel = overview?.rto_model
+  const cvBench = overview?.cv_benchmark
   const actSum = overview?.active_summary
 
   const shipOpts = activeShipmentsQ.data ?? []
@@ -327,17 +330,24 @@ export default function AnalyticsPage() {
           </p>
         </div>
         <div className="head-actions">
-          <input
-            className="input-sm"
-            value={actor}
-            onChange={(e) => setActor(e.target.value)}
-            placeholder="Supervisor actor"
-          />
+          <span className="mono-chip">
+            {user?.username ?? '—'} · {user?.role.toUpperCase() ?? 'USER'}
+          </span>
+          <select
+            className="select-sm"
+            value={scoreMode}
+            onChange={(e) => setScoreMode(e.target.value === 'rule' ? 'rule' : 'hybrid')}
+            title="Switch between pure deterministic rules and Hybrid ML + RTO + CV mode"
+          >
+            <option value="hybrid">Hybrid ML + RTO + CV</option>
+            <option value="rule">Pure Rule Engine (No ML)</option>
+          </select>
           <button
             type="button"
             className="btn"
             onClick={() => trainMut.mutate()}
-            disabled={trainMut.isPending}
+            disabled={!isAdmin || trainMut.isPending}
+            title={!isAdmin ? 'Admin role required to retrain ML model' : undefined}
           >
             <RefreshCw size={14} /> Retrain ML
           </button>
@@ -345,21 +355,37 @@ export default function AnalyticsPage() {
             type="button"
             className="btn primary"
             onClick={() => genMut.mutate()}
-            disabled={genMut.isPending}
+            disabled={!canSupervise || genMut.isPending}
+            title={!canSupervise ? 'Supervisor or Admin role required' : undefined}
           >
             <Sparkles size={14} /> Run decision engine
           </button>
         </div>
       </div>
 
+      {(overviewQ.error || recsQ.error || agingQ.error || advancedQ.error) && (
+        <div className="error">
+          {String(
+            (overviewQ.error as Error)?.message ||
+              (recsQ.error as Error)?.message ||
+              (agingQ.error as Error)?.message ||
+              (advancedQ.error as Error)?.message
+          )}
+        </div>
+      )}
+
       <div className="metrics">
         <Metric
-          label="ML MODEL ROC-AUC"
-          value={model ? model.roc_auc.toFixed(3) : '—'}
+          label="DELIVERY & RTO ROC-AUC"
+          value={
+            model
+              ? `${model.roc_auc.toFixed(3)} / ${(rtoModel?.roc_auc ?? 0).toFixed(3)}`
+              : '—'
+          }
           note={
             model
-              ? `Accuracy ${model.accuracy}% · ${model.train_samples + model.test_samples} historical attempts`
-              : 'Training on historical attempts'
+              ? `Delivery P/R ${model.precision ?? '—'}/${model.recall ?? '—'} · RTO P/R ${rtoModel?.precision ?? '—'}/${rtoModel?.recall ?? '—'}`
+              : 'Training delivery & RTO classifiers'
           }
           icon={Brain}
         />
@@ -628,12 +654,21 @@ export default function AnalyticsPage() {
                             {r.readiness_score}/100
                           </span>
                           <small>
-                            ML {Math.round((r.predicted_probability ?? 0) * 100)}% · {r.urgency.toUpperCase()}
+                            {r.predicted_probability !== null
+                              ? `OFD ${Math.round(r.predicted_probability * 100)}%`
+                              : 'RULE ONLY'}
+                            {r.rto_probability != null
+                              ? ` · RTO ${Math.round(r.rto_probability * 100)}% (${(r.rto_risk_tier ?? 'low').toUpperCase()})`
+                              : ''}{' '}
+                            · {r.urgency.toUpperCase()}
                           </small>
                         </td>
                         <td>
                           <span className={actionBadgeClass(r.action)}>{r.action}</span>
                           {r.hold_until && <small>Hold until {r.hold_until}</small>}
+                          {r.decision_summary && (
+                            <small className="remark-cell">{r.decision_summary}</small>
+                          )}
                         </td>
                         <td>
                           <div className="pills">
@@ -662,13 +697,14 @@ export default function AnalyticsPage() {
                               type="button"
                               className="btn xs primary"
                               onClick={() => applyMut.mutate({ recId: r.recommendation_id })}
-                              disabled={applyMut.isPending}
+                              disabled={!canSupervise || applyMut.isPending}
                             >
                               <Check size={12} /> Accept
                             </button>
                             <button
                               type="button"
                               className="btn xs"
+                              disabled={!canSupervise}
                               onClick={() => {
                                 setOverrideReason('')
                                 setOverrideTarget(r)
@@ -792,7 +828,7 @@ export default function AnalyticsPage() {
                 type="button"
                 className="btn primary"
                 onClick={() => simBatchMut.mutate()}
-                disabled={simBatchMut.isPending}
+                disabled={!canSupervise || simBatchMut.isPending}
               >
                 <MessageSquare size={14} /> Simulate batch outreach (12 loads)
               </button>
@@ -1025,8 +1061,30 @@ export default function AnalyticsPage() {
 
             <div className="panel">
               <div className="inspector-card-head">
+                <small>CV PIXEL BASELINE VS VISION CLASSIFIER</small>
+                <span className="mono">{cvBench ? `${cvBench.train_samples}/${cvBench.test_samples} PNGs` : '—'}</span>
+              </div>
+              {cvBench && (
+                <div className="mix-grid mt-sm">
+                  <div className="mix-cell">
+                    <small>PIXEL BASELINE</small>
+                    <b>{cvBench.baseline_metrics.accuracy}% ACC</b>
+                    <small className="mono">
+                      P {cvBench.baseline_metrics.precision} / R {cvBench.baseline_metrics.recall}
+                    </small>
+                  </div>
+                  <div className="mix-cell">
+                    <small>TRAINED VISION</small>
+                    <b>{cvBench.trained_metrics.accuracy}% ACC</b>
+                    <small className="mono">
+                      AUC {cvBench.trained_metrics.roc_auc} · P/R {cvBench.trained_metrics.precision}/{cvBench.trained_metrics.recall}
+                    </small>
+                  </div>
+                </div>
+              )}
+              <div className="inspector-card-head mt-sm">
                 <small>RECENT CV INSPECTIONS ({(cvListQ.data ?? []).length})</small>
-                <span className="mono">Prototype parser + rule scorer</span>
+                <span className="mono">Real PNG pixel decode + defect flags</span>
               </div>
               {(cvListQ.data ?? []).length === 0 ? (
                 <div className="empty">No CV box inspections recorded yet.</div>
@@ -1041,10 +1099,13 @@ export default function AnalyticsPage() {
                         <span className={cvGradeClass(cv.condition_grade)}>
                           {cv.condition_grade} ({cv.cv_integrity_score}/100)
                         </span>
+                        {cv.analysis_mode && <span className="mono-chip">{cv.analysis_mode}</span>}
                       </div>
                       <small>
                         {cv.filename} ({cv.image_format}
-                        {cv.width_px && cv.height_px ? ` ${cv.width_px}×${cv.height_px}` : ''}) ·{' '}
+                        {cv.width_px && cv.height_px ? ` ${cv.width_px}×${cv.height_px}` : ''})
+                        {cv.damage_probability != null ? ` · Dmg ${Math.round(cv.damage_probability * 100)}%` : ''}
+                        {' · '}
                         {cv.inspected_at.replace('T', ' ')}
                       </small>
                       {cv.notes && <p>{cv.notes}</p>}

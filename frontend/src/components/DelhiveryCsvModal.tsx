@@ -1,7 +1,8 @@
 import { useState } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { Download, FileSpreadsheet, Upload, X } from 'lucide-react'
-import { getDelhiveryExportUrl, importDelhiveryCsv } from '../api'
+import { downloadAuthenticatedFile, getDelhiveryExportPath, importDelhiveryCsv } from '../api'
+import { useAuth } from './AuthContext'
 import { useToast } from './ToastContext'
 import type { DelhiveryImportResult } from '../types'
 
@@ -18,7 +19,7 @@ export function DelhiveryCsvModal({
 }) {
   const qc = useQueryClient()
   const { pushToast } = useToast()
-  const [actor, setActor] = useState('supervisor.ops')
+  const { user, canSupervise } = useAuth()
   const [filename, setFilename] = useState('delhivery_export.csv')
   const [csvText, setCsvText] = useState('')
   const [autoAssign, setAutoAssign] = useState(true)
@@ -30,7 +31,6 @@ export function DelhiveryCsvModal({
       importDelhiveryCsv({
         csv_text: csvText,
         filename,
-        actor,
         auto_assign_batches: autoAssign,
       }),
     onSuccess: (res) => {
@@ -75,24 +75,38 @@ export function DelhiveryCsvModal({
 
         <div className="stack mt-sm">
           <div className="csv-export-strip">
-            <a
+            <button
+              type="button"
               className="btn xs"
-              href={getDelhiveryExportUrl({
-                batch_id: currentBatchId || undefined,
-                state: currentState && currentState !== '__ALL__' ? currentState : undefined,
-                include_history: true,
-              })}
-              download
+              onClick={() =>
+                void downloadAuthenticatedFile(
+                  getDelhiveryExportPath({
+                    batch_id: currentBatchId || undefined,
+                    state: currentState && currentState !== '__ALL__' ? currentState : undefined,
+                    include_history: true,
+                  }),
+                  'smartlm_shipments_delhivery.csv'
+                ).catch((err: Error) =>
+                  pushToast({ tone: 'error', title: 'CSV export failed', detail: err.message })
+                )
+              }
             >
               <Download size={13} /> Export current shipments (.csv)
-            </a>
-            <a
+            </button>
+            <button
+              type="button"
               className="btn xs ghost"
-              href={getDelhiveryExportUrl({ template_only: true })}
-              download
+              onClick={() =>
+                void downloadAuthenticatedFile(
+                  getDelhiveryExportPath({ template_only: true }),
+                  'delhivery_template_117cols.csv'
+                ).catch((err: Error) =>
+                  pushToast({ tone: 'error', title: 'Template download failed', detail: err.message })
+                )
+              }
             >
               <FileSpreadsheet size={13} /> Download 117-col template
-            </a>
+            </button>
           </div>
 
           <label
@@ -122,12 +136,9 @@ export function DelhiveryCsvModal({
           </label>
 
           <div className="inline-controls">
-            <input
-              className="input-sm"
-              value={actor}
-              onChange={(e) => setActor(e.target.value)}
-              placeholder="Supervisor actor"
-            />
+            <span className="mono-chip">
+              OPERATOR: {user?.username ?? '—'} ({user?.role.toUpperCase() ?? 'USER'})
+            </span>
             <label className="checkbox-inline">
               <input
                 type="checkbox"
@@ -192,8 +203,9 @@ export function DelhiveryCsvModal({
             <button
               type="button"
               className="btn primary"
-              disabled={!csvText.trim() || importMut.isPending}
+              disabled={!canSupervise || !csvText.trim() || importMut.isPending}
               onClick={() => importMut.mutate()}
+              title={!canSupervise ? 'Supervisor or Admin role required for CSV import' : undefined}
             >
               <Upload size={14} />
               {importMut.isPending ? 'Importing…' : `Import ${filename}`}

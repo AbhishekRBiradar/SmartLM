@@ -75,6 +75,8 @@ def build_ops_metadata(s: Shipment, attempt_count: int | None = None) -> dict:
         "in_center": ext.get("In Center") or "BLR_Nelamangala_H (Karnataka)",
         "parent_dispatch_center": ext.get("Parent Dispatch Center") or "BLR_Hoskote_GW (Karnataka)",
         "scan_location": ext.get("Scan location") or ext.get("Dispatch Center") or default_center,
+        "bag_seal_no": s.bag_seal_no or ext.get("Bag seal no") or "",
+        "assigned_rider": s.assigned_rider or "",
         "nsl_current_code": ext.get("NSL Current Code") or nsl_code,
         "nsl_codes": nsl_trail,
         "current_status": cur_status,

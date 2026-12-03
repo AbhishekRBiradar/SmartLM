@@ -4,54 +4,384 @@ from fastapi import HTTPException
 from sqlalchemy.orm import Session, joinedload
 from app.clock import get_now, get_today
 from app.config import settings
-from app.models import CustomerContact, HubOperation, Recommendation, Shipment
+from app.models import CVInspection, CustomerContact, HubOperation, Recommendation, Shipment
 from app.services.aging import evaluate_shipment_aging
 from app.services.audit import record_audit
 from app.services.dispatch import apply_hard_hold, release_hard_hold
-from app.services.ml_predictor import get_delivery_model, predict_delivery_probability
+from app.services.ml_predictor import (
+    explain_prediction_shap,
+    get_delivery_model,
+    predict_delivery_probability,
+)
+from app.services.rto_predictor import get_rto_model, predict_shipment_rto
 from app.services.shipment_queries import get_scanned_counts_map
+from app.services.shipment_rules import (
+    evaluate_availability_and_segment,
+    next_receiving_date,
+)
 from app.services.state_machine import ACTIVE_HUB_STATES, DISPATCHED_STATES, transition_shipment
 
 
-def _next_receiving_date(receiving_days: list[int], start: date, max_days: int) -> date | None:
-    if not receiving_days:
-        return None
-    for offset in range(1, max_days + 1):
-        candidate = start + timedelta(days=offset)
-        if candidate.weekday() in receiving_days:
-            return candidate
-    return None
-
-
-def _compute_aging_category(hub_age: int, sla_deadline: date, today: date) -> str:
-    if hub_age >= settings.max_hold_days or today > sla_deadline:
+def _compute_urgency(hub_age: int, sla_deadline: date, today: date, days_early: int, state: str, cod: bool, damaged: bool = False, rto_tier: str = "low") -> str:
+    if damaged or today >= sla_deadline or hub_age >= settings.max_hold_days:
         return "critical"
-    if hub_age >= 3:
-        return "warning"
-    if hub_age >= 1:
-        return "watch"
-    return "none"
-
-
-def _compute_urgency(hub_age: int, sla_deadline: date, today: date, days_early: int, state: str, cod: bool) -> str:
-    if today >= sla_deadline or hub_age >= settings.max_hold_days:
-        return "critical"
-    if hub_age >= 3 or (sla_deadline - today).days <= 1 or state == "DISPATCH_BLOCKED":
+    if hub_age >= 3 or (sla_deadline - today).days <= 1 or state == "DISPATCH_BLOCKED" or rto_tier == "high":
         return "high"
-    if days_early > 0 or cod:
+    if days_early > 0 or cod or rto_tier == "elevated":
         return "medium"
     return "low"
 
 
-def score_active_shipments(db: Session, *, actor: str = "decision_engine") -> list[Recommendation]:
-    """Run hybrid ML + operational rule scoring across all active hub shipments."""
+def _latest_cv_map(db: Session, shipment_ids: list[str]) -> dict[str, CVInspection]:
+    if not shipment_ids:
+        return {}
+    rows = (
+        db.query(CVInspection)
+        .filter(CVInspection.shipment_id.in_(shipment_ids))
+        .order_by(CVInspection.inspected_at.desc())
+        .all()
+    )
+    out: dict[str, CVInspection] = {}
+    for r in rows:
+        if r.shipment_id not in out:
+            out[r.shipment_id] = r
+    return out
+
+
+def _evaluate_shipment_core(
+    s: Shipment,
+    *,
+    today: date,
+    scanned: int,
+    contact: CustomerContact | None,
+    latest_cv: CVInspection | None,
+    congested: bool,
+    mode: str,
+    delivery_model=None,
+    rto_model=None,
+) -> dict:
+    """Unified SmartLM decision flow enforcing hard constraints before availability and ML risk."""
+    c = s.customer
+    avail = evaluate_availability_and_segment(s, c, today)
+    aging = evaluate_shipment_aging(s, today)
+    hub_age = aging["hub_age_days"]
+    days_early = avail["days_early"]
+    max_hold_date = today + timedelta(days=settings.max_hold_days)
+
+    use_ml = mode == "hybrid" and delivery_model is not None and rto_model is not None
+    if use_ml:
+        prob = predict_delivery_probability(delivery_model, s, c, today)
+        shap_info = explain_prediction_shap(delivery_model, s, c, today)
+        rto_info = predict_shipment_rto(rto_model, s, c, today)
+        rto_prob = rto_info["rto_probability"]
+        rto_tier = rto_info["risk_tier"]
+    else:
+        prob = None
+        shap_info = None
+        rto_info = None
+        rto_prob = None
+        rto_tier = "rule_only"
+
+    incomplete_pieces = scanned < s.expected_box_count and not s.split_authorized
+    multi_partial_or_batched = incomplete_pieces and (
+        s.dispatch_batch_id is not None
+        or (s.expected_box_count > 1 and scanned > 0)
+        or s.lifecycle_state == "DISPATCH_BLOCKED"
+    )
+    damaged_hold = bool(latest_cv and latest_cv.condition_grade == "DAMAGED_HOLD")
+    minor_scuff_critical = bool(
+        latest_cv
+        and latest_cv.condition_grade == "MINOR_SCUFF"
+        and (s.shipment_type in {"fragile", "heavy"} or avail["is_heavy"])
+    )
+
+    reasons: list[str] = []
+    human_reasons: list[str] = []
+    hold_until: date | None = None
+    action = "DISPATCH_TODAY"
+
+    # STAGE 1: Hard operational safety & SLA constraints (cannot be bypassed by ML or preferences)
+    if s.lifecycle_state == "HELD" and s.hold_until and s.hold_until > today and hub_age < settings.max_hold_days:
+        action = "MAINTAIN_HOLD"
+        hold_until = s.hold_until
+        reasons.append("CURRENTLY_ON_HARD_HOLD")
+        human_reasons.append(f"Currently placed on Hard Hold until {s.hold_until.isoformat()}")
+    elif damaged_hold:
+        action = "INSPECT_DAMAGE"
+        reasons.append("CV_DAMAGED_HOLD_BLOCKED")
+        human_reasons.append(
+            f"Damage inspection flagged {latest_cv.condition_grade} ({latest_cv.cv_integrity_score}/100) — inspect and keep off dock"
+        )
+    elif hub_age >= settings.max_hold_days or today > s.sla_deadline:
+        action = "ESCALATE_AGING"
+        if hub_age >= settings.max_hold_days:
+            reasons.append(f"AGED_{hub_age}D_EXCEEDS_MAX_HOLD")
+            human_reasons.append(f"Aged {hub_age}d at hub (reached {settings.max_hold_days}d max hold limit)")
+        if today > s.sla_deadline:
+            reasons.append(f"PAST_SLA_{(today - s.sla_deadline).days}D")
+            human_reasons.append(f"Past internal SLA by {(today - s.sla_deadline).days}d")
+    elif multi_partial_or_batched:
+        action = "RESOLVE_PIECES"
+        reasons.append(f"MISSING_PIECES_{scanned}_OF_{s.expected_box_count}")
+        human_reasons.append(f"Missing child scans ({scanned}/{s.expected_box_count} scanned)")
+        if s.dispatch_batch_id:
+            reasons.append(f"BLOCKING_{s.dispatch_batch_id}")
+    elif minor_scuff_critical:
+        action = "INSPECT_DAMAGE"
+        reasons.append("CV_MINOR_SCUFF_VERIFY")
+        human_reasons.append(f"Surface scuff flagged ({latest_cv.cv_integrity_score}/100) on fragile/heavy parcel — verify before OFD")
+
+    # STAGE 2: Customer availability, B2B/B2C/B2BC/B2BR/B2BRC segment & heavy-shipment policy
+    elif not avail["receives_today"]:
+        next_rec = next_receiving_date(c, today, settings.max_hold_days)
+        reasons.append("NON_RECEIVING_WEEKDAY")
+        if avail["is_business"]:
+            reasons.append("B2B_CLOSED_TODAY")
+        human_reasons.extend(avail["notes"])
+        if next_rec and next_rec <= s.sla_deadline:
+            action = "HOLD_WEEKEND_B2B"
+            hold_until = next_rec
+        else:
+            action = "CONFIRM_CUSTOMER"
+            reasons.append("SLA_REQUIRES_CONFIRMATION")
+            human_reasons.append("Hold until next receiving day would violate SLA — confirm alternate handoff")
+    elif avail["is_heavy"] and s.lifecycle_state != "CUSTOMER_CONFIRMED":
+        action = "CONFIRM_CUSTOMER"
+        reasons.append("HEAVY_CONFIRMATION_REQUIRED")
+        human_reasons.extend(avail["notes"])
+    elif days_early > 0:
+        reasons.append(f"EARLY_ARRIVAL_{days_early}D")
+        if c.accepts_early_delivery == "yes" and (not use_ml or (prob is not None and prob >= 0.70)) and rto_tier != "high":
+            action = "DISPATCH_TODAY"
+            reasons.append("EARLY_DELIVERY_ACCEPTED")
+            human_reasons.append(f"Arrived {days_early}d early and customer accepts early delivery")
+        elif c.accepts_early_delivery == "no":
+            reasons.append("CUSTOMER_DECLINES_EARLY")
+            human_reasons.append(f"Arrived {days_early}d early; {avail['customer_segment']} customer declines early drops")
+            if s.promised_date <= max_hold_date and s.promised_date <= s.sla_deadline:
+                action = "HOLD_EARLY"
+                hold_until = s.promised_date
+            else:
+                action = "CONFIRM_CUSTOMER"
+                reasons.append("MAX_HOLD_CONSTRAINED")
+        else:
+            action = "CONFIRM_CUSTOMER"
+            hold_until = min(s.promised_date, max_hold_date)
+            reasons.append("EARLY_CONSENT_UNCONFIRMED")
+            human_reasons.append(f"Arrived {days_early}d early with unconfirmed slot consent")
+
+    # STAGE 3: Dedicated ML Attempt + Shipment RTO Risk gating (Hybrid mode only)
+    elif use_ml and rto_tier == "high" and s.lifecycle_state != "CUSTOMER_CONFIRMED":
+        action = "CONFIRM_CUSTOMER"
+        reasons.append(f"HIGH_RTO_RISK_{int(round((rto_prob or 0.0) * 100))}PCT")
+        if rto_info:
+            human_reasons.extend(rto_info["risk_factors"][:2])
+    elif s.payment_mode == "cod" and s.lifecycle_state != "CUSTOMER_CONFIRMED" and ((use_ml and ((prob or 0) < 0.72 or (rto_prob or 0) >= 0.30)) or s.cod_amount >= 2500):
+        action = "CONFIRM_CUSTOMER"
+        reasons.append(f"COD_CONFIRMATION_NEEDED_{s.cod_amount}")
+        human_reasons.append(f"COD Rs. {s.cod_amount} requires delivery readiness confirmation")
+    elif use_ml and (prob is not None and prob < 0.55) and s.lifecycle_state != "CUSTOMER_CONFIRMED":
+        action = "CONFIRM_CUSTOMER"
+        reasons.append(f"LOW_ML_PROB_{int(round(prob * 100))}PCT")
+        human_reasons.append(f"Predicted single-attempt success {round(prob * 100)}% below dispatch threshold")
+    else:
+        action = "DISPATCH_TODAY"
+        reasons.append("RECEIVING_DAY_MATCH")
+        human_reasons.append(f"{avail['customer_segment']} receiving schedule open today with verified prerequisites")
+
+    if s.lifecycle_state == "CUSTOMER_CONFIRMED":
+        reasons.append("CUSTOMER_CONFIRMED")
+    if contact and contact.response == "no_response":
+        reasons.append("PRIOR_CONTACT_NO_RESPONSE")
+    if s.split_authorized:
+        reasons.append("SPLIT_DISPATCH_AUTHORIZED")
+    if congested and action == "DISPATCH_TODAY":
+        reasons.append("HUB_CONGESTION_CLEAR_LOAD")
+
+    if use_ml and prob is not None and rto_prob is not None:
+        reasons.append(f"ML_PROB_{int(round(prob * 100))}PCT")
+        reasons.append(f"RTO_RISK_{int(round(rto_prob * 100))}PCT")
+        if shap_info:
+            top_driver = next((d for d in shap_info["contributions"] if abs(d["shap_log_odds"]) > 0.08), None)
+            if top_driver:
+                sign = "+" if top_driver["prob_delta_pct"] >= 0 else ""
+                human_reasons.append(f"SHAP driver: {top_driver['label']} ({sign}{top_driver['prob_delta_pct']}%)")
+        if rto_info and rto_info["risk_factors"] and action != "CONFIRM_CUSTOMER":
+            human_reasons.append(rto_info["risk_factors"][0])
+
+    # Readiness score (ML-free in rule mode, blended in hybrid mode)
+    if use_ml and prob is not None and rto_prob is not None:
+        score = prob * 42.0 + (1.0 - rto_prob) * 20.0
+    else:
+        score = 54.0 if s.payment_mode == "prepaid" else 42.0
+    if avail["receives_today"]:
+        score += 14.0
+    if not incomplete_pieces:
+        score += 12.0
+    elif scanned > 0:
+        score += 5.0
+    if s.lifecycle_state == "CUSTOMER_CONFIRMED":
+        score += 12.0
+    if avail["is_heavy"] and s.lifecycle_state != "CUSTOMER_CONFIRMED":
+        score -= 12.0
+    if days_early > 0 and c.accepts_early_delivery == "no":
+        score -= 18.0
+    if s.lifecycle_state == "DISPATCH_BLOCKED":
+        score -= 20.0
+    if s.lifecycle_state == "HELD":
+        score -= 15.0
+    if damaged_hold:
+        score = min(score, 22.0)
+    elif minor_scuff_critical:
+        score -= 16.0
+    if action == "ESCALATE_AGING":
+        score = min(score, 48.0)
+    readiness = int(max(5, min(99, round(score))))
+
+    urgency = _compute_urgency(
+        hub_age,
+        s.sla_deadline,
+        today,
+        days_early,
+        s.lifecycle_state,
+        s.payment_mode == "cod",
+        damaged=damaged_hold,
+        rto_tier=rto_tier,
+    )
+
+    step_label = {
+        "DISPATCH_TODAY": "Dispatch now",
+        "CONFIRM_CUSTOMER": "Contact & confirm customer",
+        "HOLD_WEEKEND_B2B": f"Hold until {hold_until.isoformat() if hold_until else 'next receiving day'}",
+        "HOLD_EARLY": f"Hold until {hold_until.isoformat() if hold_until else s.promised_date.isoformat()}",
+        "MAINTAIN_HOLD": f"Maintain Hard Hold until {hold_until.isoformat() if hold_until else 'release'}",
+        "RESOLVE_PIECES": "Resolve missing box scans before dispatch",
+        "INSPECT_DAMAGE": "Inspect parcel condition / apply damage Hard Hold",
+        "ESCALATE_AGING": "Escalate aged/SLA-critical shipment immediately",
+    }.get(action, action)
+    why_line = "; ".join(dict.fromkeys(human_reasons)) if human_reasons else "Operational rules satisfied"
+    decision_summary = f"{step_label} — {why_line}"
+
+    evidence = {
+        "mode": mode,
+        "availability": avail,
+        "customer_confirmation": {
+            "latest_channel": contact.channel if contact else None,
+            "latest_response": contact.response if contact else None,
+            "requested_date": contact.requested_date.isoformat() if (contact and contact.requested_date) else None,
+            "confirmed_state": s.lifecycle_state == "CUSTOMER_CONFIRMED",
+        },
+        "rto_prediction": {
+            "rto_probability_pct": round(rto_prob * 100.0, 1) if rto_prob is not None else None,
+            "risk_tier": rto_tier,
+            "risk_factors": rto_info["risk_factors"] if rto_info else [],
+            "preventive_actions": rto_info["preventive_actions"] if rto_info else [],
+        },
+        "damage_inspection": {
+            "inspected": latest_cv is not None,
+            "condition_grade": latest_cv.condition_grade if latest_cv else "NOT_INSPECTED",
+            "cv_integrity_score": latest_cv.cv_integrity_score if latest_cv else None,
+            "analysis_mode": getattr(latest_cv, "analysis_mode", None) if latest_cv else None,
+            "damage_probability": getattr(latest_cv, "damage_probability", None) if latest_cv else None,
+            "detected_flags": (latest_cv.detected_flags or []) if latest_cv else [],
+        },
+        "aging_sla": aging,
+        "dispatch_integrity": {
+            "pieces_scanned": scanned,
+            "pieces_expected": s.expected_box_count,
+            "split_authorized": bool(s.split_authorized),
+            "batch_id": s.dispatch_batch_id,
+        },
+        "hub_congested": congested,
+    }
+
+    return {
+        "readiness_score": readiness,
+        "urgency": urgency,
+        "predicted_probability": prob,
+        "rto_probability": rto_prob,
+        "rto_risk_tier": rto_tier,
+        "action": action,
+        "reason_codes": reasons,
+        "decision_summary": decision_summary,
+        "evidence": evidence,
+        "hold_until": hold_until,
+        "aging_category": aging["aging_category"],
+        "scorer_type": "rule" if mode == "rule" else "hybrid_ml",
+    }
+
+
+def evaluate_shipment_pipeline(db: Session, shipment_id: str, *, mode: str = "hybrid") -> dict:
+    """Evaluate and return the complete 6-step intelligence decision flow for a single shipment."""
+    clean_mode = "rule" if mode.strip().lower() == "rule" else "hybrid"
+    s = (
+        db.query(Shipment)
+        .options(joinedload(Shipment.customer), joinedload(Shipment.attempts))
+        .filter(Shipment.shipment_id == shipment_id)
+        .first()
+    )
+    if not s or not s.customer:
+        raise HTTPException(status_code=404, detail="Shipment not found")
+
+    today = get_today()
+    scanned = get_scanned_counts_map(db, [s.shipment_id]).get(s.shipment_id, 0)
+    contact = (
+        db.query(CustomerContact)
+        .filter(CustomerContact.shipment_id == s.shipment_id)
+        .order_by(CustomerContact.contact_time.desc())
+        .first()
+    )
+    latest_cv = (
+        db.query(CVInspection)
+        .filter(CVInspection.shipment_id == s.shipment_id)
+        .order_by(CVInspection.inspected_at.desc())
+        .first()
+    )
+    hub = db.query(HubOperation).first()
+    active = db.query(Shipment).filter(Shipment.lifecycle_state.in_(ACTIVE_HUB_STATES)).all()
+    size_units = {"small": 1, "medium": 2, "large": 4, "bulky": 7}
+    occupied = sum(size_units.get(x.shipment_size, 1) for x in active)
+    congested = (occupied / hub.max_capacity_units >= settings.congestion_threshold) if (hub and hub.max_capacity_units) else False
+
+    delivery_model = get_delivery_model(db) if clean_mode == "hybrid" else None
+    rto_model = get_rto_model(db) if clean_mode == "hybrid" else None
+
+    result = _evaluate_shipment_core(
+        s,
+        today=today,
+        scanned=scanned,
+        contact=contact,
+        latest_cv=latest_cv,
+        congested=congested,
+        mode=clean_mode,
+        delivery_model=delivery_model,
+        rto_model=rto_model,
+    )
+    return {
+        "shipment_id": s.shipment_id,
+        "master_awb": s.master_awb,
+        "lifecycle_state": s.lifecycle_state,
+        **result,
+    }
+
+
+def score_active_shipments(
+    db: Session,
+    *,
+    actor: str = "decision_engine",
+    mode: str = "hybrid",
+) -> list[Recommendation]:
+    """Run unified rule or hybrid ML + RTO + CV + aging decision scoring across active hub shipments."""
+    clean_mode = "rule" if mode.strip().lower() == "rule" else "hybrid"
     today = get_today()
     now = get_now()
-    model = get_delivery_model(db)
+
+    delivery_model = get_delivery_model(db) if clean_mode == "hybrid" else None
+    rto_model = get_rto_model(db) if clean_mode == "hybrid" else None
 
     shipments = (
         db.query(Shipment)
-        .options(joinedload(Shipment.customer))
+        .options(joinedload(Shipment.customer), joinedload(Shipment.attempts))
         .filter(Shipment.lifecycle_state.in_(ACTIVE_HUB_STATES))
         .order_by(Shipment.promised_date.asc(), Shipment.shipment_id.asc())
         .all()
@@ -61,8 +391,8 @@ def score_active_shipments(db: Session, *, actor: str = "decision_engine") -> li
 
     shipment_ids = [s.shipment_id for s in shipments]
     scanned_map = get_scanned_counts_map(db, shipment_ids)
+    cv_map = _latest_cv_map(db, shipment_ids)
 
-    # Fetch latest contact per shipment
     contacts = (
         db.query(CustomerContact)
         .filter(CustomerContact.shipment_id.in_(shipment_ids))
@@ -80,129 +410,42 @@ def score_active_shipments(db: Session, *, actor: str = "decision_engine") -> li
     occupancy_ratio = (occupied / hub.max_capacity_units) if hub and hub.max_capacity_units else 0.0
     congested = occupancy_ratio >= settings.congestion_threshold
 
-    # Expire older pending recommendations for active shipments before storing fresh batch
     db.query(Recommendation).filter(
         Recommendation.shipment_id.in_(shipment_ids),
         Recommendation.status == "pending",
     ).delete(synchronize_session=False)
 
     created: list[Recommendation] = []
-    max_hold_date = today + timedelta(days=settings.max_hold_days)
-
     for s in shipments:
-        c = s.customer
-        rec_days = c.receiving_days if isinstance(c.receiving_days, list) else [0, 1, 2, 3, 4, 5, 6]
-        scanned = scanned_map.get(s.shipment_id, 0)
-        aging = evaluate_shipment_aging(s, today)
-        hub_age = aging["hub_age_days"]
-        days_early = max(0, (s.promised_date - today).days)
-        prob = predict_delivery_probability(model, s, c, today)
-        contact = latest_contact.get(s.shipment_id)
-        aging_cat = aging["aging_category"]
-        urgency = _compute_urgency(hub_age, s.sla_deadline, today, days_early, s.lifecycle_state, s.payment_mode == "cod")
-
-        reasons: list[str] = []
-        hold_until: date | None = None
-        action = "DISPATCH_TODAY"
-
-        incomplete_pieces = scanned < s.expected_box_count and not s.split_authorized
-        multi_partial_or_batched = incomplete_pieces and (
-            s.dispatch_batch_id is not None or (s.expected_box_count > 1 and scanned > 0) or s.lifecycle_state == "DISPATCH_BLOCKED"
+        if not s.customer:
+            continue
+        evaluated = _evaluate_shipment_core(
+            s,
+            today=today,
+            scanned=scanned_map.get(s.shipment_id, 0),
+            contact=latest_contact.get(s.shipment_id),
+            latest_cv=cv_map.get(s.shipment_id),
+            congested=congested,
+            mode=clean_mode,
+            delivery_model=delivery_model,
+            rto_model=rto_model,
         )
-
-        if s.lifecycle_state == "HELD" and s.hold_until and s.hold_until > today and hub_age < settings.max_hold_days:
-            action = "MAINTAIN_HOLD"
-            hold_until = s.hold_until
-            reasons.append("CURRENTLY_ON_HARD_HOLD")
-        elif hub_age >= settings.max_hold_days or today > s.sla_deadline:
-            action = "ESCALATE_AGING"
-            if hub_age >= settings.max_hold_days:
-                reasons.append(f"AGED_{hub_age}D_EXCEEDS_MAX_HOLD")
-            if today > s.sla_deadline:
-                reasons.append(f"PAST_SLA_{(today - s.sla_deadline).days}D")
-        elif multi_partial_or_batched:
-            action = "RESOLVE_PIECES"
-            reasons.append(f"MISSING_PIECES_{scanned}_OF_{s.expected_box_count}")
-            if s.dispatch_batch_id:
-                reasons.append(f"BLOCKING_{s.dispatch_batch_id}")
-        elif today.weekday() not in rec_days:
-            next_rec = _next_receiving_date(rec_days, today, settings.max_hold_days)
-            reasons.append("NON_RECEIVING_WEEKDAY")
-            if c.customer_type == "B2B":
-                reasons.append("B2B_CLOSED_TODAY")
-            if next_rec and next_rec <= s.sla_deadline:
-                action = "HOLD_WEEKEND_B2B"
-                hold_until = next_rec
-            else:
-                action = "CONFIRM_CUSTOMER"
-                reasons.append("SLA_REQUIRES_CONFIRMATION")
-        elif days_early > 0:
-            reasons.append(f"EARLY_ARRIVAL_{days_early}D")
-            if c.accepts_early_delivery == "no" or (contact and contact.response == "declined_early"):
-                action = "HOLD_EARLY"
-                hold_until = min(s.promised_date, max_hold_date)
-                reasons.append("CUSTOMER_DECLINES_EARLY")
-            elif s.lifecycle_state == "CUSTOMER_CONFIRMED" or (
-                c.accepts_early_delivery == "yes" and s.payment_mode == "prepaid" and prob >= 0.72
-            ):
-                action = "DISPATCH_TODAY"
-                reasons.append("EARLY_DELIVERY_ELIGIBLE")
-            else:
-                action = "CONFIRM_CUSTOMER"
-                hold_until = min(s.promised_date, max_hold_date)
-                reasons.append("EARLY_CONSENT_UNCONFIRMED")
-        elif s.payment_mode == "cod" and s.lifecycle_state != "CUSTOMER_CONFIRMED" and (prob < 0.72 or s.cod_amount >= 2500):
-            action = "CONFIRM_CUSTOMER"
-            reasons.append(f"COD_CONFIRMATION_NEEDED_{s.cod_amount}")
-        elif prob < 0.55 and s.lifecycle_state != "CUSTOMER_CONFIRMED":
-            action = "CONFIRM_CUSTOMER"
-            reasons.append(f"LOW_ML_PROB_{int(round(prob * 100))}PCT")
-        else:
-            action = "DISPATCH_TODAY"
-            reasons.append("RECEIVING_DAY_MATCH")
-
-        if s.lifecycle_state == "CUSTOMER_CONFIRMED":
-            reasons.append("CUSTOMER_CONFIRMED")
-        if contact and contact.response == "no_response":
-            reasons.append("PRIOR_CONTACT_NO_RESPONSE")
-        if s.split_authorized:
-            reasons.append("SPLIT_DISPATCH_AUTHORIZED")
-        if congested and action == "DISPATCH_TODAY":
-            reasons.append("HUB_CONGESTION_CLEAR_LOAD")
-        reasons.append(f"ML_PROB_{int(round(prob * 100))}PCT")
-
-        # Readiness score 0..100
-        score = prob * 55.0
-        if today.weekday() in rec_days:
-            score += 18.0
-        if not incomplete_pieces:
-            score += 15.0
-        elif scanned > 0:
-            score += 6.0
-        if s.lifecycle_state == "CUSTOMER_CONFIRMED":
-            score += 12.0
-        if days_early > 0 and c.accepts_early_delivery == "no":
-            score -= 22.0
-        if s.lifecycle_state == "DISPATCH_BLOCKED":
-            score -= 20.0
-        if s.lifecycle_state == "HELD":
-            score -= 15.0
-        if action == "ESCALATE_AGING":
-            score = min(score, 48.0)
-        readiness = int(max(5, min(99, round(score))))
-
         rec = Recommendation(
             recommendation_id=f"REC-{uuid4().hex[:10].upper()}",
             shipment_id=s.shipment_id,
             created_at=now,
-            readiness_score=readiness,
-            urgency=urgency,
-            predicted_probability=prob,
-            action=action,
-            reason_codes=reasons,
-            hold_until=hold_until,
-            aging_category=aging_cat,
-            scorer_type="hybrid_ml",
+            readiness_score=evaluated["readiness_score"],
+            urgency=evaluated["urgency"],
+            predicted_probability=evaluated["predicted_probability"],
+            rto_probability=evaluated["rto_probability"],
+            rto_risk_tier=evaluated["rto_risk_tier"],
+            action=evaluated["action"],
+            reason_codes=evaluated["reason_codes"],
+            decision_summary=evaluated["decision_summary"],
+            evidence=evaluated["evidence"],
+            hold_until=evaluated["hold_until"],
+            aging_category=evaluated["aging_category"],
+            scorer_type=evaluated["scorer_type"],
             status="pending",
         )
         db.add(rec)
@@ -212,7 +455,12 @@ def score_active_shipments(db: Session, *, actor: str = "decision_engine") -> li
         db,
         actor=actor,
         supervisor_action="RECOMMENDATIONS_GENERATED",
-        details={"count": len(created), "model_mode": model.mode, "roc_auc": model.roc_auc},
+        details={
+            "count": len(created),
+            "scorer_mode": clean_mode,
+            "delivery_roc_auc": delivery_model.roc_auc if delivery_model else None,
+            "rto_roc_auc": rto_model.roc_auc if rto_model else None,
+        },
     )
     db.commit()
     for r in created:
@@ -263,8 +511,12 @@ def list_recommendations(
             "readiness_score": rec.readiness_score,
             "urgency": rec.urgency,
             "predicted_probability": rec.predicted_probability,
+            "rto_probability": getattr(rec, "rto_probability", None),
+            "rto_risk_tier": getattr(rec, "rto_risk_tier", None),
             "action": rec.action,
             "reason_codes": rec.reason_codes or [],
+            "decision_summary": getattr(rec, "decision_summary", None),
+            "evidence": getattr(rec, "evidence", None),
             "hold_until": rec.hold_until,
             "aging_category": rec.aging_category,
             "scorer_type": rec.scorer_type,
@@ -317,8 +569,8 @@ def apply_recommendation(
     action = rec.action
     reason = override_reason.strip() if override_reason else f"Accepted AI recommendation {rec.action}"
 
-    if action in {"HOLD_WEEKEND_B2B", "HOLD_EARLY", "MAINTAIN_HOLD"}:
-        target_hold = rec.hold_until or (today + timedelta(days=1))
+    if action in {"HOLD_WEEKEND_B2B", "HOLD_EARLY", "MAINTAIN_HOLD", "INSPECT_DAMAGE"}:
+        target_hold = rec.hold_until or (today + timedelta(days=2 if action == "INSPECT_DAMAGE" else 1))
         max_hold = today + timedelta(days=settings.max_hold_days)
         if target_hold < today:
             target_hold = today + timedelta(days=1)

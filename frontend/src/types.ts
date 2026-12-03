@@ -3,6 +3,8 @@ export type CustomerOption = {
   name: string
   customer_type: string
   pincode: string
+  sunday_delivery_allowed?: boolean | null
+  accepts_heavy_deliveries?: boolean
 }
 
 export type ShipmentPiece = {
@@ -39,6 +41,8 @@ export type Shipment = {
   hold_reason: string | null
   split_authorized: boolean
   split_dispatched_boxes: number | null
+  assigned_rider?: string | null
+  bag_seal_no?: string | null
   external_source?: string
   city: string
   region: string
@@ -90,6 +94,8 @@ export type ShipmentDetail = Shipment & {
     receiving_days: number[]
     accepts_early_delivery: string
     preferred_time_window: string
+    sunday_delivery_allowed?: boolean | null
+    accepts_heavy_deliveries?: boolean
   }
   pieces: ShipmentPiece[]
   attempts: {
@@ -126,6 +132,8 @@ export type BatchSummary = {
   closed_at: string | null
   override_reason: string | null
   override_by: string | null
+  default_rider_id?: string | null
+  bag_seal_no?: string | null
   shipment_count: number
   total_expected_pieces: number
   total_scanned_pieces: number
@@ -145,12 +153,16 @@ export type BatchShipmentItem = {
   customer_name: string
   pincode: string
   payment_mode: string
+  cod_amount: number
+  order_value: number
   lifecycle_state: string
   pieces_scanned: number
   pieces_expected: number
   missing_barcodes: string[]
   split_authorized: boolean
   split_reason: string | null
+  assigned_rider?: string | null
+  bag_seal_no?: string | null
   pieces: ShipmentPiece[]
 }
 
@@ -217,8 +229,12 @@ export type Recommendation = {
   readiness_score: number
   urgency: string
   predicted_probability: number | null
+  rto_probability?: number | null
+  rto_risk_tier?: string | null
   action: string
   reason_codes: string[]
+  decision_summary?: string | null
+  evidence?: Record<string, unknown> | null
   hold_until: string | null
   aging_category: string
   scorer_type: string
@@ -244,6 +260,9 @@ export type AnalyticsOverview = {
     train_samples: number
     test_samples: number
     accuracy: number
+    precision?: number
+    recall?: number
+    f1_score?: number
     roc_auc: number
     brier_score: number
     global_success_rate_pct: number
@@ -272,6 +291,42 @@ export type AnalyticsOverview = {
       success_rate: number
     }[]
   }
+  rto_model?: {
+    mode: string
+    validation_strategy: string
+    train_samples: number
+    test_samples: number
+    positive_test_count: number
+    accuracy: number
+    precision: number
+    recall: number
+    f1_score: number
+    roc_auc: number
+    brier_score: number
+    base_rto_rate_pct: number
+    decision_threshold: number
+    trained_at: string
+    feature_importance: {
+      feature: string
+      label: string
+      weight: number
+      direction: string
+    }[]
+    calibration: {
+      bucket: string
+      count: number
+      predicted_pct: number
+      actual_pct: number
+    }[]
+  } | null
+  cv_benchmark?: {
+    train_samples: number
+    test_samples: number
+    baseline_metrics: { accuracy: number; precision: number; recall: number; roc_auc: number; brier_score: number }
+    trained_metrics: { accuracy: number; precision: number; recall: number; roc_auc: number; brier_score: number }
+    trained_at: string
+    dataset_note: string
+  } | null
   active_summary: {
     total_active: number
     recommendations_pending: number
@@ -401,9 +456,90 @@ export type CVInspection = {
   condition_grade: 'PASS' | 'MINOR_SCUFF' | 'DAMAGED_HOLD' | string
   detected_flags: string[]
   barcode_detected: string | null
+  analysis_mode?: string
+  damage_probability?: number | null
+  pixel_features?: Record<string, number> | null
   notes: string | null
   inspector: string
   inspected_at: string
   auto_held: boolean
   resulting_state: string
+}
+
+export type UserRole = 'admin' | 'supervisor' | 'scanner'
+
+export type AuthUser = {
+  user_id: string
+  username: string
+  full_name: string
+  role: UserRole | string
+  is_active: boolean
+  created_at: string
+}
+
+export type AuthTokenResponse = {
+  access_token: string
+  token_type: string
+  expires_in: number
+  user: AuthUser
+}
+
+export type ShipmentDecisionFlow = {
+  shipment_id: string
+  master_awb: string
+  lifecycle_state: string
+  readiness_score: number
+  urgency: string
+  predicted_probability: number | null
+  rto_probability: number | null
+  rto_risk_tier: string | null
+  action: string
+  reason_codes: string[]
+  decision_summary: string | null
+  scorer_type: string
+  evidence: {
+    mode: string
+    availability: {
+      customer_segment: string
+      is_business: boolean
+      is_heavy: boolean
+      weight_kg: number
+      receives_today: boolean
+      sunday_delivery_allowed: boolean
+      accepts_heavy_deliveries: boolean
+      effective_receiving_days: number[]
+      days_early: number
+      next_receiving_date: string | null
+      requires_confirmation: boolean
+      notes: string[]
+    }
+    rto_prediction: {
+      rto_probability_pct: number | null
+      risk_tier: string
+      risk_factors: string[]
+      preventive_actions: string[]
+    }
+    damage_inspection: {
+      inspected: boolean
+      condition_grade: string
+      cv_integrity_score: number | null
+      analysis_mode: string | null
+      damage_probability: number | null
+      detected_flags: string[]
+    }
+    aging_sla: {
+      hub_age_days: number
+      sla_days_remaining: number
+      sla_pressure: string
+      hold_headroom_days: number
+      aging_rule_summary: string
+    }
+    dispatch_integrity: {
+      pieces_scanned: number
+      pieces_expected: number
+      split_authorized: boolean
+      batch_id: string | null
+    }
+    hub_congested: boolean
+  }
 }

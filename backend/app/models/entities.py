@@ -12,12 +12,14 @@ class Customer(Base):
     __tablename__ = "customers"
     customer_id: Mapped[str] = mapped_column(String(36), primary_key=True)
     name: Mapped[str] = mapped_column(String(120), nullable=False)
-    customer_type: Mapped[str] = mapped_column(String(8), nullable=False)
+    customer_type: Mapped[str] = mapped_column(String(12), nullable=False)
     pincode: Mapped[str] = mapped_column(String(6), nullable=False, index=True)
     address_type: Mapped[str] = mapped_column(String(30), default="residential")
     receiving_days: Mapped[list] = mapped_column(JSON, default=list)
     accepts_early_delivery: Mapped[str] = mapped_column(String(10), default="unknown")
     preferred_time_window: Mapped[str] = mapped_column(String(20), default="any")
+    sunday_delivery_allowed: Mapped[bool | None] = mapped_column(Boolean, nullable=True, default=None)
+    accepts_heavy_deliveries: Mapped[bool] = mapped_column(Boolean, default=True)
     persona: Mapped[str] = mapped_column(String(40), nullable=False)  # generator-only
     shipments: Mapped[list["Shipment"]] = relationship(back_populates="customer")
 
@@ -47,6 +49,8 @@ class Shipment(Base):
     split_dispatched_boxes: Mapped[int | None] = mapped_column(Integer, nullable=True)
     external_source: Mapped[str | None] = mapped_column(String(32), nullable=True)
     external_payload: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    assigned_rider: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    bag_seal_no: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
     dispatch_batch_id: Mapped[str | None] = mapped_column(ForeignKey("dispatch_batches.batch_id"), nullable=True, index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), onupdate=func.now())
@@ -87,6 +91,8 @@ class DispatchBatch(Base):
     closed_at: Mapped[datetime | None] = mapped_column(DateTime)
     override_reason: Mapped[str | None] = mapped_column(Text)
     override_by: Mapped[str | None] = mapped_column(String(120))
+    default_rider_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    bag_seal_no: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
 class BoxScan(Base):
     __tablename__ = "box_scans"
@@ -120,8 +126,12 @@ class Recommendation(Base):
     readiness_score: Mapped[int] = mapped_column(Integer, nullable=False)
     urgency: Mapped[str] = mapped_column(String(12), nullable=False)
     predicted_probability: Mapped[float | None] = mapped_column(Float)
+    rto_probability: Mapped[float | None] = mapped_column(Float, nullable=True)
+    rto_risk_tier: Mapped[str | None] = mapped_column(String(16), nullable=True)
     action: Mapped[str] = mapped_column(String(24), nullable=False)
     reason_codes: Mapped[list] = mapped_column(JSON, default=list)
+    decision_summary: Mapped[str | None] = mapped_column(Text, nullable=True)
+    evidence: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     hold_until: Mapped[object | None] = mapped_column(Date)
     aging_category: Mapped[str] = mapped_column(String(16), default="none")
     scorer_type: Mapped[str] = mapped_column(String(12), default="rule")
@@ -163,9 +173,24 @@ class CVInspection(Base):
     condition_grade: Mapped[str] = mapped_column(String(24), nullable=False)
     detected_flags: Mapped[list] = mapped_column(JSON, default=list)
     barcode_detected: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    analysis_mode: Mapped[str] = mapped_column(String(32), default="pixel_baseline")
+    damage_probability: Mapped[float | None] = mapped_column(Float, nullable=True)
+    pixel_features: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)
     inspector: Mapped[str] = mapped_column(String(120), nullable=False)
     inspected_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+
+
+class User(Base):
+    __tablename__ = "users"
+    user_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    username: Mapped[str] = mapped_column(String(80), unique=True, nullable=False, index=True)
+    full_name: Mapped[str] = mapped_column(String(120), nullable=False)
+    role: Mapped[str] = mapped_column(String(24), nullable=False, default="scanner")
+    password_hash: Mapped[str] = mapped_column(String(256), nullable=False)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+
 
 Index("ix_shipments_state_promised", Shipment.lifecycle_state, Shipment.promised_date)
 Index("ix_shipments_arrival_state", Shipment.hub_arrival_date, Shipment.lifecycle_state)

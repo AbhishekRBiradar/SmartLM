@@ -26,8 +26,20 @@ not integrated with any real logistics provider.
 - **Phase 7 — Advanced Intelligence**: Modeled hub congestion optimizer, 7-day inbound/capacity
   forecasting, and prototype CV box/label inspection (`/advanced/overview`, `/advanced/cv/inspect`)
 - **Delhivery 117-Column CSV/TSV Sync**: MPS grouping & upsert (`/integrations/delhivery/import`, `/integrations/delhivery/export`)
+- **Production Hardening**:
+  - **RBAC Token Auth (`/auth/login`, `/auth/me`, `/auth/users`)**: Signed bearer tokens & scrypt-hashed accounts replacing spoofable actor inputs (`admin.ops / admin123`, `supervisor.ops / supervisor123`, `scanner.dock / scanner123`).
+  - **Printable PDF Run-Sheets & 4x6 Parcel Labels**: Dispatch manifests grouped by `Rider` & `Bag seal no` (`/batches/{id}/manifest.pdf`) and vector-barcode shipping labels (`/batches/{id}/labels.pdf`, `/shipments/{id}/label.pdf`).
+  - **Docker Compose + GitHub Actions CI**: Containerized PostgreSQL 16 + FastAPI + Nginx SPA stack (`docker compose up --build`) and automated `pytest` + `npm run build` CI workflow (`.github/workflows/ci.yml`).
 
-## Run backend (Command Prompt / `cmd.exe`, Python 3.10+)
+## Quick Start with Docker Compose (PostgreSQL + Backend + Frontend)
+```bat
+cd /d d:\smartlm
+docker compose up --build
+```
+- Frontend: http://localhost:3000 (auto-proxies `/api/*` to FastAPI)
+- Backend API Docs: http://localhost:8000/docs
+
+## Run backend locally (Command Prompt / `cmd.exe`, Python 3.10+)
 ```bat
 cd /d d:\smartlm\backend
 py -3.10 -m venv .venv

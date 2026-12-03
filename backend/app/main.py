@@ -4,26 +4,29 @@ from sqlalchemy.orm import Session
 from app.config import settings
 from app.clock import get_today
 from app.database import init_db, get_db
-from app.models import DispatchBatch, HubOperation, Shipment
-from app.routers import analytics, audit, batches, integrations, shipments
+from app.models import DispatchBatch, HubOperation, Shipment, User
+from app.routers import analytics, audit, auth, batches, integrations, shipments
 from app.schemas import DashboardSummary
+from app.services.auth import get_current_user
 from app.services.state_machine import ACTIVE_HUB_STATES
 
 init_db()
 
 app = FastAPI(
     title=settings.app_name,
-    version="0.2.0",
+    version="0.3.0",
     description="Synthetic last-mile logistics decision-support & operational integrity prototype",
 )
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+    allow_origins=settings.cors_origin_list,
+    allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
+app.include_router(auth.router)
 app.include_router(shipments.router)
 app.include_router(batches.router)
 app.include_router(audit.router)
@@ -43,7 +46,10 @@ def health():
 
 
 @app.get("/dashboard/summary", response_model=DashboardSummary)
-def dashboard_summary(db: Session = Depends(get_db)):
+def dashboard_summary(
+    _: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
     today = get_today()
     at_hub = (
         db.query(Shipment)

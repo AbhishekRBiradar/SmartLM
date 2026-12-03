@@ -3,7 +3,8 @@ from sqlalchemy.orm import Session, joinedload
 from app.clock import get_today
 from app.config import settings
 from app.database import get_db
-from app.models import Recommendation, Shipment
+from app.models import Recommendation, Shipment, User
+from app.services.auth import get_current_user, require_roles
 from app.schemas import (
     AgingQueueOut,
     AnalyticsOverviewOut,
@@ -19,6 +20,7 @@ from app.schemas import (
 )
 from app.services.advanced_intel import (
     get_congestion_and_forecast,
+    get_cv_benchmark_metrics,
     inspect_box_cv,
     list_cv_inspections,
 )
@@ -28,6 +30,7 @@ from app.services.customer_sim import (
     simulate_batch_contacts,
     simulate_customer_contact,
 )
+from app.services.damage_cv import train_vision_damage_model
 from app.services.ml_predictor import (
     explain_prediction_shap,
     get_delivery_model,
@@ -36,8 +39,14 @@ from app.services.ml_predictor import (
 )
 from app.services.recommendations import (
     apply_recommendation,
+    evaluate_shipment_pipeline,
     list_recommendations,
     score_active_shipments,
+)
+from app.services.rto_predictor import (
+    get_rto_feature_importance,
+    get_rto_model,
+    predict_shipment_rto,
 )
 from app.services.state_machine import ACTIVE_HUB_STATES
 
@@ -52,6 +61,7 @@ def get_recommendations(
     shipment_id: str | None = None,
     auto_generate: bool = Query(default=False),
     limit: int = Query(default=200, ge=1, le=500),
+    _: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     rows = list_recommendations(
@@ -70,17 +80,31 @@ def get_recommendations(
 
 @router.post("/recommendations/generate", response_model=list[RecommendationOut])
 def generate_recommendations(
-    payload: GenerateRecommendationsRequest,
+    payload: GenerateRecommendationsRequest | None = None,
+    mode: str = Query(default="hybrid"),
+    current_user: User = Depends(require_roles("supervisor", "admin")),
     db: Session = Depends(get_db),
 ):
-    score_active_shipments(db, actor=payload.actor)
+    resolved_mode = payload.mode if (payload and payload.mode != "hybrid") else mode
+    score_active_shipments(db, actor=current_user.username, mode=resolved_mode)
     return list_recommendations(db, status="pending", limit=300)
+
+
+@router.get("/shipments/{shipment_id}/decision-flow")
+def get_shipment_decision_flow(
+    shipment_id: str,
+    mode: str = Query(default="hybrid"),
+    _: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    return evaluate_shipment_pipeline(db, shipment_id, mode=mode)
 
 
 @router.post("/recommendations/{recommendation_id}/apply")
 def apply_recommendation_action(
     recommendation_id: str,
     payload: ApplyRecommendationRequest,
+    current_user: User = Depends(require_roles("supervisor", "admin")),
     db: Session = Depends(get_db),
 ):
     rec = (
@@ -93,7 +117,7 @@ def apply_recommendation_action(
     return apply_recommendation(
         db,
         rec,
-        actor=payload.actor,
+        actor=current_user.username,
         override_action=payload.override_action,
         override_reason=payload.override_reason,
     )
@@ -105,6 +129,7 @@ def get_contacts(
     channel: str | None = None,
     response: str | None = None,
     limit: int = Query(default=100, ge=1, le=300),
+    _: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     return list_contacts(
@@ -119,6 +144,7 @@ def get_contacts(
 @router.post("/contacts/simulate", response_model=CustomerContactOut, status_code=201)
 def simulate_single_contact(
     payload: SimulateContactRequest,
+    current_user: User = Depends(require_roles("supervisor", "admin")),
     db: Session = Depends(get_db),
 ):
     s = (
@@ -133,7 +159,7 @@ def simulate_single_contact(
         db,
         s,
         channel=payload.channel,
-        actor=payload.actor,
+        actor=current_user.username,
         forced_response=payload.forced_response,
         requested_date=payload.requested_date,
     )
@@ -153,12 +179,13 @@ def simulate_single_contact(
 @router.post("/contacts/simulate-batch", response_model=list[CustomerContactOut])
 def simulate_batch(
     payload: SimulateBatchContactsRequest,
+    current_user: User = Depends(require_roles("supervisor", "admin")),
     db: Session = Depends(get_db),
 ):
     contacts = simulate_batch_contacts(
         db,
         channel=payload.channel,
-        actor=payload.actor,
+        actor=current_user.username,
         limit=payload.limit,
     )
     if not contacts:
@@ -170,6 +197,10 @@ def simulate_batch(
 
 def _build_overview(db: Session, *, force_retrain: bool = False) -> dict:
     model = get_delivery_model(db, force_retrain=force_retrain)
+    rto_model = get_rto_model(db, force_retrain=force_retrain)
+    if force_retrain:
+        train_vision_damage_model()
+    cv_bench = get_cv_benchmark_metrics()
     today = get_today()
 
     active = (
@@ -197,7 +228,7 @@ def _build_overview(db: Session, *, force_retrain: bool = False) -> dict:
         urg = r["urgency"]
         action_counts[act] = action_counts.get(act, 0) + 1
         urgency_counts[urg] = urgency_counts.get(urg, 0) + 1
-        if act in {"HOLD_WEEKEND_B2B", "HOLD_EARLY", "CONFIRM_CUSTOMER", "RESOLVE_PIECES"}:
+        if act in {"HOLD_WEEKEND_B2B", "HOLD_EARLY", "CONFIRM_CUSTOMER", "RESOLVE_PIECES", "INSPECT_DAMAGE"}:
             p = r["predicted_probability"] if r["predicted_probability"] is not None else 0.5
             prevented_failures += max(0.0, 1.0 - p)
 
@@ -214,6 +245,9 @@ def _build_overview(db: Session, *, force_retrain: bool = False) -> dict:
             "train_samples": model.train_samples,
             "test_samples": model.test_samples,
             "accuracy": round(model.accuracy * 100, 1),
+            "precision": model.precision,
+            "recall": model.recall,
+            "f1_score": model.f1_score,
             "roc_auc": model.roc_auc,
             "brier_score": model.brier_score,
             "global_success_rate_pct": round(model.global_rate * 100, 1),
@@ -223,6 +257,25 @@ def _build_overview(db: Session, *, force_retrain: bool = False) -> dict:
             "weekday_stats": model.weekday_stats,
             "pincode_stats": model.pincode_stats,
         },
+        "rto_model": {
+            "mode": rto_model.mode,
+            "validation_strategy": rto_model.validation_strategy,
+            "train_samples": rto_model.train_samples,
+            "test_samples": rto_model.test_samples,
+            "positive_test_count": rto_model.positive_test_count,
+            "accuracy": round(rto_model.accuracy * 100, 1),
+            "precision": rto_model.precision,
+            "recall": rto_model.recall,
+            "f1_score": rto_model.f1_score,
+            "roc_auc": rto_model.roc_auc,
+            "brier_score": rto_model.brier_score,
+            "base_rto_rate_pct": round(rto_model.global_rto_rate * 100, 1),
+            "decision_threshold": rto_model.decision_threshold,
+            "trained_at": rto_model.trained_at,
+            "feature_importance": get_rto_feature_importance(rto_model),
+            "calibration": rto_model.calibration,
+        },
+        "cv_benchmark": cv_bench,
         "active_summary": {
             "total_active": len(active),
             "recommendations_pending": len(pending_recs),
@@ -238,12 +291,18 @@ def _build_overview(db: Session, *, force_retrain: bool = False) -> dict:
 
 
 @router.get("/analytics/overview", response_model=AnalyticsOverviewOut)
-def get_analytics_overview(db: Session = Depends(get_db)):
+def get_analytics_overview(
+    _: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
     return _build_overview(db, force_retrain=False)
 
 
 @router.post("/analytics/train", response_model=AnalyticsOverviewOut)
-def retrain_delivery_model(db: Session = Depends(get_db)):
+def retrain_delivery_model(
+    _: User = Depends(require_roles("admin")),
+    db: Session = Depends(get_db),
+):
     return _build_overview(db, force_retrain=True)
 
 
@@ -252,6 +311,7 @@ def get_aging_queue(
     aging_tier: str | None = None,
     sla_pressure: str | None = None,
     limit: int = Query(default=200, ge=1, le=500),
+    _: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     return get_aging_priority_queue(
@@ -263,7 +323,11 @@ def get_aging_queue(
 
 
 @router.get("/analytics/shap/{shipment_id}", response_model=ShapExplanationOut)
-def get_shipment_shap_explanation(shipment_id: str, db: Session = Depends(get_db)):
+def get_shipment_shap_explanation(
+    shipment_id: str,
+    _: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
     s = (
         db.query(Shipment)
         .options(joinedload(Shipment.customer))
@@ -276,8 +340,34 @@ def get_shipment_shap_explanation(shipment_id: str, db: Session = Depends(get_db
     return explain_prediction_shap(model, s, s.customer, get_today())
 
 
+@router.get("/analytics/rto/{shipment_id}")
+def get_shipment_rto_explanation(
+    shipment_id: str,
+    _: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    s = (
+        db.query(Shipment)
+        .options(joinedload(Shipment.customer), joinedload(Shipment.attempts))
+        .filter(Shipment.shipment_id == shipment_id)
+        .first()
+    )
+    if not s or not s.customer:
+        raise HTTPException(status_code=404, detail="Shipment not found")
+    rto_model = get_rto_model(db)
+    return predict_shipment_rto(rto_model, s, s.customer, get_today())
+
+
+@router.get("/advanced/cv/metrics")
+def get_cv_metrics(_: User = Depends(get_current_user)):
+    return get_cv_benchmark_metrics()
+
+
 @router.get("/advanced/overview")
-def get_advanced_intelligence(db: Session = Depends(get_db)):
+def get_advanced_intelligence(
+    _: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
     return get_congestion_and_forecast(db)
 
 
@@ -285,13 +375,18 @@ def get_advanced_intelligence(db: Session = Depends(get_db)):
 def get_cv_inspections(
     shipment_id: str | None = None,
     limit: int = Query(default=50, ge=1, le=200),
+    _: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     return list_cv_inspections(db, shipment_id=shipment_id, limit=limit)
 
 
 @router.post("/advanced/cv/inspect", response_model=CVInspectionOut, status_code=201)
-def run_cv_inspection(payload: CVInspectRequest, db: Session = Depends(get_db)):
+def run_cv_inspection(
+    payload: CVInspectRequest,
+    current_user: User = Depends(require_roles("scanner", "supervisor", "admin")),
+    db: Session = Depends(get_db),
+):
     return inspect_box_cv(
         db,
         shipment_id=payload.shipment_id,
@@ -301,5 +396,5 @@ def run_cv_inspection(payload: CVInspectRequest, db: Session = Depends(get_db)):
         damage_flags=payload.damage_flags,
         simulated_condition=payload.simulated_condition,
         auto_hold_if_damaged=payload.auto_hold_if_damaged,
-        actor=payload.actor,
+        actor=current_user.username,
     )

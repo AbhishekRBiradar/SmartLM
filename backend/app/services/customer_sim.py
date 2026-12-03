@@ -8,6 +8,7 @@ from app.config import settings
 from app.models import Customer, CustomerContact, Shipment
 from app.services.audit import record_audit
 from app.services.dispatch import apply_hard_hold
+from app.services.shipment_rules import effective_receiving_days, is_business_customer, is_heavy_shipment
 from app.services.state_machine import ACTIVE_HUB_STATES, DISPATCHED_STATES, transition_shipment
 
 VALID_CHANNELS = {"whatsapp", "ivr", "sms"}
@@ -30,21 +31,28 @@ def _choose_simulated_response(
     today: date,
     existing_count: int,
 ) -> tuple[str, date | None]:
-    rec_days = customer.receiving_days if isinstance(customer.receiving_days, list) else [0, 1, 2, 3, 4, 5, 6]
+    rec_days = effective_receiving_days(customer)
     days_early = max(0, (shipment.promised_date - today).days)
     seed_val = f"{shipment.shipment_id}:{existing_count}:{settings.random_seed}"
     rng = random.Random(seed_val)
 
-    # Operational rules from persona & customer receiving profile
+    # Operational rules from persona, B2B/B2BC/B2BR/B2BRC & heavy shipment policy
     if today.weekday() not in rec_days:
         return "rescheduled", _next_valid_day(rec_days, today, settings.max_hold_days)
 
     if days_early > 0 and customer.accepts_early_delivery == "no":
         return "declined_early", min(shipment.promised_date, today + timedelta(days=settings.max_hold_days))
 
+    heavy = is_heavy_shipment(shipment)
+    if heavy and not bool(getattr(customer, "accepts_heavy_deliveries", True)):
+        return "rescheduled", _next_valid_day(rec_days, today, settings.max_hold_days)
+
     persona = (customer.persona or "").lower()
-    if persona in {"reliable_home", "early_accepter", "b2b_open_sunday"}:
+    if persona in {"reliable_home", "early_accepter", "b2b_open_sunday", "b2brc_regional_hub"}:
         choice = rng.choices(["confirmed", "rescheduled", "no_response"], [0.80, 0.12, 0.08])[0]
+    elif persona in {"b2br_retail_shop", "b2bc_corporate_dock"} or is_business_customer(customer):
+        probs = [0.55, 0.30, 0.15] if heavy else [0.72, 0.18, 0.10]
+        choice = rng.choices(["confirmed", "rescheduled", "no_response"], probs)[0]
     elif persona == "cod_refuser" and shipment.payment_mode == "cod":
         choice = rng.choices(["no_response", "rescheduled", "confirmed"], [0.45, 0.35, 0.20])[0]
     elif persona in {"working_professional", "frequently_absent"}:

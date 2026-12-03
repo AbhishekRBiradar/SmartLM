@@ -1,14 +1,17 @@
 import { useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Boxes, Brain, Check, Lock, MessageSquare, Plus, ShieldAlert, Sparkles, Split, Trash2, Unlock } from 'lucide-react'
+import { Boxes, Brain, Check, Lock, MessageSquare, Plus, Printer, ShieldAlert, Sparkles, Split, Trash2, Unlock } from 'lucide-react'
 import {
   addShipmentPiece,
   applyRecommendation,
+  downloadAuthenticatedFile,
   getAuditLogs,
   getContacts,
   getRecommendations,
   getShipment,
+  getShipmentDecisionFlow,
+  getShipmentLabelPdfPath,
   getShipmentShap,
   hardHoldShipment,
   releaseHoldShipment,
@@ -16,8 +19,10 @@ import {
   simulateContact,
   splitDispatchShipment,
   transitionShipmentState,
+  updateCustomerSchedule,
   updateExpectedBoxes,
 } from '../api'
+import { useAuth } from '../components/AuthContext'
 import { stateBadgeClass } from '../components/ShipmentInspector'
 import { useToast } from '../components/ToastContext'
 
@@ -25,8 +30,8 @@ export default function ShipmentDetailPage() {
   const { id = '' } = useParams()
   const qc = useQueryClient()
   const { pushToast } = useToast()
+  const { user, canSupervise } = useAuth()
 
-  const [actor, setActor] = useState('supervisor.ops')
   const [customChildAwb, setCustomChildAwb] = useState('')
   const [boxCountInput, setBoxCountInput] = useState<number | null>(null)
   const [transitionReason, setTransitionReason] = useState('')
@@ -57,9 +62,15 @@ export default function ShipmentDetailPage() {
     queryFn: () => getShipmentShap(id),
     enabled: Boolean(id),
   })
+  const flowQ = useQuery({
+    queryKey: ['decisionFlow', id],
+    queryFn: () => getShipmentDecisionFlow(id, 'hybrid'),
+    enabled: Boolean(id),
+  })
 
   const refreshAll = () => {
     qc.invalidateQueries({ queryKey: ['shipment', id] })
+    qc.invalidateQueries({ queryKey: ['decisionFlow', id] })
     qc.invalidateQueries({ queryKey: ['auditLogs'] })
     qc.invalidateQueries({ queryKey: ['recommendations'] })
     qc.invalidateQueries({ queryKey: ['contacts'] })
@@ -71,7 +82,7 @@ export default function ShipmentDetailPage() {
   }
 
   const applyRecMut = useMutation({
-    mutationFn: (recId: string) => applyRecommendation(recId, { actor }),
+    mutationFn: (recId: string) => applyRecommendation(recId, {}),
     onSuccess: (res) => {
       refreshAll()
       pushToast({
@@ -85,7 +96,7 @@ export default function ShipmentDetailPage() {
   })
 
   const simContactMut = useMutation({
-    mutationFn: (channel: string) => simulateContact({ shipment_id: id, channel, actor }),
+    mutationFn: (channel: string) => simulateContact({ shipment_id: id, channel }),
     onSuccess: (c) => {
       refreshAll()
       pushToast({
@@ -100,7 +111,7 @@ export default function ShipmentDetailPage() {
 
   const addPieceMut = useMutation({
     mutationFn: () =>
-      addShipmentPiece(id, { child_awb: customChildAwb.trim() || undefined, actor }),
+      addShipmentPiece(id, { child_awb: customChildAwb.trim() || undefined }),
     onSuccess: (p) => {
       setCustomChildAwb('')
       refreshAll()
@@ -111,7 +122,7 @@ export default function ShipmentDetailPage() {
   })
 
   const syncBoxesMut = useMutation({
-    mutationFn: (count: number) => updateExpectedBoxes(id, { expected_box_count: count, actor }),
+    mutationFn: (count: number) => updateExpectedBoxes(id, { expected_box_count: count }),
     onSuccess: (pieces) => {
       setBoxCountInput(null)
       refreshAll()
@@ -122,7 +133,7 @@ export default function ShipmentDetailPage() {
   })
 
   const removePieceMut = useMutation({
-    mutationFn: (pieceId: string) => removeShipmentPiece(id, pieceId, actor),
+    mutationFn: (pieceId: string) => removeShipmentPiece(id, pieceId),
     onSuccess: () => {
       refreshAll()
       pushToast({ tone: 'info', title: 'Removed unscanned child piece' })
@@ -135,7 +146,6 @@ export default function ShipmentDetailPage() {
     mutationFn: (targetState: string) =>
       transitionShipmentState(id, {
         target_state: targetState,
-        actor,
         reason: transitionReason.trim() || undefined,
       }),
     onSuccess: (updated) => {
@@ -152,7 +162,7 @@ export default function ShipmentDetailPage() {
   })
 
   const holdMut = useMutation({
-    mutationFn: () => hardHoldShipment(id, { actor, reason: holdReason, hold_days: holdDays }),
+    mutationFn: () => hardHoldShipment(id, { reason: holdReason, hold_days: holdDays }),
     onSuccess: (updated) => {
       setHoldReason('')
       refreshAll()
@@ -168,7 +178,7 @@ export default function ShipmentDetailPage() {
 
   const releaseMut = useMutation({
     mutationFn: () =>
-      releaseHoldShipment(id, { actor, reason: releaseReason, target_state: releaseState }),
+      releaseHoldShipment(id, { reason: releaseReason, target_state: releaseState }),
     onSuccess: (updated) => {
       setReleaseReason('')
       refreshAll()
@@ -182,7 +192,7 @@ export default function ShipmentDetailPage() {
   })
 
   const splitMut = useMutation({
-    mutationFn: () => splitDispatchShipment(id, { actor, override_reason: splitReason }),
+    mutationFn: () => splitDispatchShipment(id, { override_reason: splitReason }),
     onSuccess: (updated) => {
       setSplitReason('')
       refreshAll()
@@ -194,6 +204,24 @@ export default function ShipmentDetailPage() {
     },
     onError: (err: Error) =>
       pushToast({ tone: 'error', title: 'Split dispatch denied', detail: err.message }),
+  })
+
+  const schedMut = useMutation({
+    mutationFn: (payload: {
+      customer_type?: string
+      sunday_delivery_allowed?: boolean
+      accepts_heavy_deliveries?: boolean
+    }) => updateCustomerSchedule(q.data!.customer.customer_id, payload),
+    onSuccess: (updated) => {
+      refreshAll()
+      pushToast({
+        tone: 'success',
+        title: `Schedule updated (${updated.customer_type})`,
+        detail: `Sunday: ${updated.sunday_delivery_allowed ? 'Allowed' : 'Closed'} · Heavy: ${updated.accepts_heavy_deliveries ? 'Allowed' : 'Restricted'}`,
+      })
+    },
+    onError: (err: Error) =>
+      pushToast({ tone: 'error', title: 'Schedule update failed', detail: err.message }),
   })
 
   const s = q.data
@@ -233,6 +261,20 @@ export default function ShipmentDetailPage() {
               </p>
             </div>
             <div className="head-actions">
+              <button
+                type="button"
+                className="btn"
+                onClick={() =>
+                  void downloadAuthenticatedFile(
+                    getShipmentLabelPdfPath(s.shipment_id),
+                    `smartlm_${s.master_awb.toLowerCase()}_labels.pdf`
+                  ).catch((err: Error) =>
+                    pushToast({ tone: 'error', title: 'Label export failed', detail: err.message })
+                  )
+                }
+              >
+                <Printer size={14} /> Print Labels (PDF)
+              </button>
               {s.split_authorized && (
                 <span className="state warn">
                   SPLIT AUTH ({s.split_dispatched_boxes ?? s.pieces_scanned}/{s.pieces_expected})
@@ -286,6 +328,10 @@ export default function ShipmentDetailPage() {
                     .map((d) => ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'][d])
                     .join(', '),
                 ],
+                [
+                  'Sunday / Heavy OK',
+                  `${(s.customer.sunday_delivery_allowed ?? s.customer.receiving_days.includes(6)) ? 'Sunday Open' : 'No Sunday'} · ${s.customer.accepts_heavy_deliveries ? 'Heavy OK' : 'Dock Coord'}`,
+                ],
                 ['Accepts early', s.customer.accepts_early_delivery],
                 ['Preferred window', s.customer.preferred_time_window],
                 ['Historical attempts', String(s.attempts.length)],
@@ -301,8 +347,84 @@ export default function ShipmentDetailPage() {
                   <b>{v}</b>
                 </p>
               ))}
+              {canSupervise && (
+                <div className="pills mt-sm">
+                  {(['B2C', 'B2B', 'B2BC', 'B2BR', 'B2BRC'] as const).map((seg) => (
+                    <button
+                      key={seg}
+                      type="button"
+                      className={s.customer.customer_type === seg ? 'pill active' : 'pill'}
+                      disabled={schedMut.isPending}
+                      onClick={() => schedMut.mutate({ customer_type: seg })}
+                    >
+                      {seg}
+                    </button>
+                  ))}
+                  <button
+                    type="button"
+                    className="btn xs"
+                    disabled={schedMut.isPending}
+                    onClick={() =>
+                      schedMut.mutate({
+                        sunday_delivery_allowed: !(
+                          s.customer.sunday_delivery_allowed ?? s.customer.receiving_days.includes(6)
+                        ),
+                      })
+                    }
+                  >
+                    {(s.customer.sunday_delivery_allowed ?? s.customer.receiving_days.includes(6))
+                      ? 'Disable Sunday'
+                      : 'Allow Sunday'}
+                  </button>
+                </div>
+              )}
             </div>
           </div>
+
+          {flowQ.data && (
+            <div className="panel">
+              <div className="inspector-card-head">
+                <small>UNIFIED SMARTLM DECISION PIPELINE (AVAILABILITY → CONFIRMATION → RTO → CV → SLA)</small>
+                <span className="good">{flowQ.data.action} ({flowQ.data.readiness_score}/100)</span>
+              </div>
+              {flowQ.data.decision_summary && (
+                <p className="mt-sm">{flowQ.data.decision_summary}</p>
+              )}
+              <div className="mix-grid mt-sm">
+                <div className="mix-cell">
+                  <small>1. AVAILABILITY / SEGMENT</small>
+                  <b>
+                    {flowQ.data.evidence.availability.customer_segment} ·{' '}
+                    {flowQ.data.evidence.availability.receives_today ? 'OPEN TODAY' : 'CLOSED'}
+                  </b>
+                  <small>
+                    {flowQ.data.evidence.availability.is_heavy
+                      ? `Heavy ${flowQ.data.evidence.availability.weight_kg}kg (Confirm req.)`
+                      : `Weight ${flowQ.data.evidence.availability.weight_kg}kg`}
+                  </small>
+                </div>
+                <div className="mix-cell">
+                  <small>2. DEDICATED RTO RISK</small>
+                  <b>
+                    {flowQ.data.evidence.rto_prediction.rto_probability_pct ?? '—'}% (
+                    {flowQ.data.evidence.rto_prediction.risk_tier.toUpperCase()})
+                  </b>
+                  <small>
+                    {flowQ.data.evidence.rto_prediction.risk_factors[0] ?? 'Low historical RTO risk'}
+                  </small>
+                </div>
+                <div className="mix-cell">
+                  <small>3. DAMAGE / SLA &amp; PIECES</small>
+                  <b>
+                    {flowQ.data.evidence.damage_inspection.condition_grade} ·{' '}
+                    {flowQ.data.evidence.dispatch_integrity.pieces_scanned}/
+                    {flowQ.data.evidence.dispatch_integrity.pieces_expected}
+                  </b>
+                  <small>{flowQ.data.evidence.aging_sla.aging_rule_summary}</small>
+                </div>
+              </div>
+            </div>
+          )}
 
           <section>
             <div className="sectionhead">
@@ -312,7 +434,7 @@ export default function ShipmentDetailPage() {
                   Child pieces ({s.pieces_scanned}/{s.pieces_expected} scanned)
                 </h2>
               </div>
-              {!isTerminal && (
+              {canSupervise && !isTerminal && (
                 <div className="inline-controls">
                   <input
                     className="input-sm input-num"
@@ -358,7 +480,7 @@ export default function ShipmentDetailPage() {
                   <span className={p.scan_status === 'scanned' ? 'good' : 'bad'}>
                     {p.scan_status}
                   </span>
-                  {!isTerminal && p.scan_status !== 'scanned' && s.pieces.length > 1 && (
+                  {canSupervise && !isTerminal && p.scan_status !== 'scanned' && s.pieces.length > 1 && (
                     <button
                       type="button"
                       className="icon-btn"
@@ -379,8 +501,8 @@ export default function ShipmentDetailPage() {
               <small>BACKEND-ENFORCED STATE TRANSITIONS</small>
               <div className="stack">
                 <label className="field-inline">
-                  <span>Supervisor actor</span>
-                  <input value={actor} onChange={(e) => setActor(e.target.value)} />
+                  <span>Authenticated Operator</span>
+                  <input value={`${user?.username ?? '—'} (${user?.role.toUpperCase() ?? 'USER'})`} readOnly />
                 </label>
                 <label className="field-inline">
                   <span>Transition reason</span>
@@ -400,7 +522,7 @@ export default function ShipmentDetailPage() {
                         type="button"
                         className="btn xs"
                         onClick={() => transitionMut.mutate(nextState)}
-                        disabled={transitionMut.isPending}
+                        disabled={!canSupervise || transitionMut.isPending}
                       >
                         → {nextState.replaceAll('_', ' ')}
                       </button>
@@ -436,7 +558,7 @@ export default function ShipmentDetailPage() {
                       value={holdDays}
                       onChange={(e) => setHoldDays(Number(e.target.value))}
                     />
-                    <button type="submit" className="btn xs warn" disabled={holdMut.isPending}>
+                    <button type="submit" className="btn xs warn" disabled={!canSupervise || holdMut.isPending}>
                       <Lock size={12} /> Hard Hold
                     </button>
                   </div>
@@ -467,7 +589,7 @@ export default function ShipmentDetailPage() {
                       <option value="AT_HUB">AT_HUB</option>
                       <option value="CUSTOMER_CONFIRMED">CUSTOMER_CONFIRMED</option>
                     </select>
-                    <button type="submit" className="btn xs primary" disabled={releaseMut.isPending}>
+                    <button type="submit" className="btn xs primary" disabled={!canSupervise || releaseMut.isPending}>
                       <Unlock size={12} /> Release Hold
                     </button>
                   </div>
@@ -490,7 +612,7 @@ export default function ShipmentDetailPage() {
                       onChange={(e) => setSplitReason(e.target.value)}
                       placeholder={`Split override reason (${s.pieces_scanned}/${s.pieces_expected} scanned)`}
                     />
-                    <button type="submit" className="btn xs primary" disabled={splitMut.isPending}>
+                    <button type="submit" className="btn xs primary" disabled={!canSupervise || splitMut.isPending}>
                       <Split size={12} /> Authorize Split Dispatch
                     </button>
                   </div>
@@ -551,7 +673,7 @@ export default function ShipmentDetailPage() {
                         type="button"
                         className="btn xs primary"
                         onClick={() => applyRecMut.mutate(recQ.data![0].recommendation_id)}
-                        disabled={applyRecMut.isPending}
+                        disabled={!canSupervise || applyRecMut.isPending}
                       >
                         <Check size={12} /> Accept &amp; Apply {recQ.data[0].action}
                       </button>
@@ -576,7 +698,7 @@ export default function ShipmentDetailPage() {
                       type="button"
                       className="btn xs"
                       onClick={() => simContactMut.mutate(ch)}
-                      disabled={simContactMut.isPending}
+                      disabled={!canSupervise || simContactMut.isPending}
                     >
                       <MessageSquare size={12} /> Simulate {ch.toUpperCase()}
                     </button>

@@ -3,6 +3,8 @@ import type {
   AgingQueueResponse,
   AnalyticsOverview,
   AuditLog,
+  AuthTokenResponse,
+  AuthUser,
   BatchDetail,
   BatchSummary,
   BoxScan,
@@ -13,12 +15,40 @@ import type {
   Recommendation,
   ShapExplanation,
   Shipment,
+  ShipmentDecisionFlow,
   ShipmentDetail,
   ShipmentPiece,
   Summary,
 } from './types'
 
 const API = import.meta.env.VITE_API_URL || 'http://127.0.0.1:8000'
+const TOKEN_KEY = 'smartlm-auth-token'
+
+let unauthorizedHandler: (() => void) | null = null
+
+export function setUnauthorizedHandler(fn: (() => void) | null): void {
+  unauthorizedHandler = fn
+}
+
+export function getStoredToken(): string | null {
+  try {
+    return window.localStorage.getItem(TOKEN_KEY)
+  } catch {
+    return null
+  }
+}
+
+export function setStoredToken(token: string | null): void {
+  try {
+    if (token) {
+      window.localStorage.setItem(TOKEN_KEY, token)
+    } else {
+      window.localStorage.removeItem(TOKEN_KEY)
+    }
+  } catch {
+    // Ignore storage access failures in restricted environments.
+  }
+}
 
 async function parseErrorMessage(r: Response): Promise<string> {
   try {
@@ -40,11 +70,33 @@ async function parseErrorMessage(r: Response): Promise<string> {
   return `API error ${r.status}`
 }
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const r = await fetch(`${API}${path}`, {
-    headers: { 'Content-Type': 'application/json', ...(init?.headers || {}) },
+async function safeFetch(path: string, init?: RequestInit): Promise<Response> {
+  try {
+    return await fetch(`${API}${path}`, init)
+  } catch {
+    throw new Error(
+      `Cannot connect to SmartLM API (${API}). Ensure FastAPI is running (uvicorn app.main:app --reload).`
+    )
+  }
+}
+
+async function request<T>(path: string, init?: RequestInit, skipAuthRedirect = false): Promise<T> {
+  const token = getStoredToken()
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    ...((init?.headers as Record<string, string> | undefined) || {}),
+  }
+  if (token && !headers.Authorization) {
+    headers.Authorization = `Bearer ${token}`
+  }
+
+  const r = await safeFetch(path, {
     ...init,
+    headers,
   })
+  if (r.status === 401 && !skipAuthRedirect && unauthorizedHandler) {
+    unauthorizedHandler()
+  }
   if (!r.ok) {
     throw new Error(await parseErrorMessage(r))
   }
@@ -53,6 +105,42 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   }
   return r.json() as Promise<T>
 }
+
+export async function downloadAuthenticatedFile(path: string, fallbackFilename: string): Promise<void> {
+  const token = getStoredToken()
+  const r = await safeFetch(path, {
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+  })
+  if (r.status === 401 && unauthorizedHandler) {
+    unauthorizedHandler()
+  }
+  if (!r.ok) {
+    throw new Error(await parseErrorMessage(r))
+  }
+  const blob = await r.blob()
+  const cd = r.headers.get('Content-Disposition') || ''
+  const match = cd.match(/filename="?([^"]+)"?/i)
+  const filename = match?.[1] || fallbackFilename
+
+  const url = window.URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = filename
+  document.body.appendChild(link)
+  link.click()
+  link.remove()
+  window.setTimeout(() => window.URL.revokeObjectURL(url), 1000)
+}
+
+export const loginUser = (username: string, password: string) =>
+  request<AuthTokenResponse>(
+    '/auth/login',
+    { method: 'POST', body: JSON.stringify({ username, password }) },
+    true
+  )
+
+export const getCurrentUser = () => request<AuthUser>('/auth/me')
+export const getUsers = () => request<AuthUser[]>('/auth/users')
 
 export const getSummary = () => request<Summary>('/dashboard/summary')
 
@@ -87,33 +175,33 @@ export const createShipment = (payload: {
   shipment_size: string
   weight_kg: number
   expected_box_count: number
-  actor: string
+  actor?: string
 }) => request<ShipmentDetail>('/shipments', { method: 'POST', body: JSON.stringify(payload) })
 
 export const getShipment = (id: string) =>
   request<ShipmentDetail>(`/shipments/${encodeURIComponent(id)}`)
 
-export const addShipmentPiece = (id: string, payload: { child_awb?: string; actor: string }) =>
+export const addShipmentPiece = (id: string, payload: { child_awb?: string; actor?: string }) =>
   request<ShipmentPiece>(`/shipments/${encodeURIComponent(id)}/pieces`, {
     method: 'POST',
     body: JSON.stringify(payload),
   })
 
-export const updateExpectedBoxes = (id: string, payload: { expected_box_count: number; actor: string }) =>
+export const updateExpectedBoxes = (id: string, payload: { expected_box_count: number; actor?: string }) =>
   request<ShipmentPiece[]>(`/shipments/${encodeURIComponent(id)}/expected-boxes`, {
     method: 'PUT',
     body: JSON.stringify(payload),
   })
 
-export const removeShipmentPiece = (shipmentId: string, pieceId: string, actor = 'supervisor') =>
+export const removeShipmentPiece = (shipmentId: string, pieceId: string) =>
   request<void>(
-    `/shipments/${encodeURIComponent(shipmentId)}/pieces/${encodeURIComponent(pieceId)}?actor=${encodeURIComponent(actor)}`,
+    `/shipments/${encodeURIComponent(shipmentId)}/pieces/${encodeURIComponent(pieceId)}`,
     { method: 'DELETE' }
   )
 
 export const transitionShipmentState = (
   id: string,
-  payload: { target_state: string; actor: string; reason?: string }
+  payload: { target_state: string; actor?: string; reason?: string }
 ) =>
   request<ShipmentDetail>(`/shipments/${encodeURIComponent(id)}/transition`, {
     method: 'POST',
@@ -122,7 +210,7 @@ export const transitionShipmentState = (
 
 export const hardHoldShipment = (
   id: string,
-  payload: { actor: string; reason: string; hold_days: number }
+  payload: { actor?: string; reason: string; hold_days: number }
 ) =>
   request<ShipmentDetail>(`/shipments/${encodeURIComponent(id)}/hard-hold`, {
     method: 'POST',
@@ -131,7 +219,7 @@ export const hardHoldShipment = (
 
 export const releaseHoldShipment = (
   id: string,
-  payload: { actor: string; reason: string; target_state: string }
+  payload: { actor?: string; reason: string; target_state: string }
 ) =>
   request<ShipmentDetail>(`/shipments/${encodeURIComponent(id)}/release-hold`, {
     method: 'POST',
@@ -140,7 +228,7 @@ export const releaseHoldShipment = (
 
 export const splitDispatchShipment = (
   id: string,
-  payload: { actor: string; override_reason: string }
+  payload: { actor?: string; override_reason: string }
 ) =>
   request<ShipmentDetail>(`/shipments/${encodeURIComponent(id)}/split-dispatch`, {
     method: 'POST',
@@ -152,28 +240,43 @@ export const getBatches = () => request<BatchSummary[]>('/batches')
 export const createBatch = (payload: {
   batch_id?: string
   cut_off_time?: string
-  actor: string
+  default_rider_id?: string
+  bag_seal_no?: string
+  actor?: string
 }) => request<BatchDetail>('/batches', { method: 'POST', body: JSON.stringify(payload) })
 
 export const getBatchDetail = (batchId: string) =>
   request<BatchDetail>(`/batches/${encodeURIComponent(batchId)}`)
 
+export const updateBatchManifest = (
+  batchId: string,
+  payload: {
+    default_rider_id?: string
+    bag_seal_no?: string
+    shipment_updates?: { shipment_id: string; assigned_rider?: string; bag_seal_no?: string }[]
+  }
+) =>
+  request<BatchDetail>(`/batches/${encodeURIComponent(batchId)}/manifest`, {
+    method: 'PATCH',
+    body: JSON.stringify(payload),
+  })
+
 export const assignBatchShipments = (
   batchId: string,
-  payload: { shipment_ids: string[]; actor: string }
+  payload: { shipment_ids: string[]; actor?: string }
 ) =>
   request<BatchDetail>(`/batches/${encodeURIComponent(batchId)}/assign`, {
     method: 'POST',
     body: JSON.stringify(payload),
   })
 
-export const removeBatchShipment = (batchId: string, shipmentId: string, actor = 'supervisor') =>
+export const removeBatchShipment = (batchId: string, shipmentId: string) =>
   request<BatchDetail>(
-    `/batches/${encodeURIComponent(batchId)}/shipments/${encodeURIComponent(shipmentId)}?actor=${encodeURIComponent(actor)}`,
+    `/batches/${encodeURIComponent(batchId)}/shipments/${encodeURIComponent(shipmentId)}`,
     { method: 'DELETE' }
   )
 
-export const scanBatchBarcode = (batchId: string, payload: { barcode: string; actor: string }) =>
+export const scanBatchBarcode = (batchId: string, payload: { barcode: string; actor?: string }) =>
   request<BoxScan>(`/batches/${encodeURIComponent(batchId)}/scan`, {
     method: 'POST',
     body: JSON.stringify(payload),
@@ -182,27 +285,33 @@ export const scanBatchBarcode = (batchId: string, payload: { barcode: string; ac
 export const resolveScanAnomaly = (
   batchId: string,
   scanId: string,
-  payload: { actor: string; reason: string }
+  payload: { actor?: string; reason: string }
 ) =>
   request<BoxScan>(
     `/batches/${encodeURIComponent(batchId)}/scans/${encodeURIComponent(scanId)}/resolve`,
     { method: 'POST', body: JSON.stringify(payload) }
   )
 
-export const validateBatch = (batchId: string, actor = 'supervisor') =>
-  request<BatchDetail>(
-    `/batches/${encodeURIComponent(batchId)}/validate?actor=${encodeURIComponent(actor)}`,
-    { method: 'POST' }
-  )
+export const validateBatch = (batchId: string) =>
+  request<BatchDetail>(`/batches/${encodeURIComponent(batchId)}/validate`, { method: 'POST' })
 
 export const closeBatch = (
   batchId: string,
-  payload: { actor: string; override_reason?: string; force_override?: boolean }
+  payload: { actor?: string; override_reason?: string; force_override?: boolean }
 ) =>
   request<BatchDetail>(`/batches/${encodeURIComponent(batchId)}/close`, {
     method: 'POST',
     body: JSON.stringify(payload),
   })
+
+export const getBatchManifestPdfPath = (batchId: string) =>
+  `/batches/${encodeURIComponent(batchId)}/manifest.pdf`
+
+export const getBatchLabelsPdfPath = (batchId: string) =>
+  `/batches/${encodeURIComponent(batchId)}/labels.pdf`
+
+export const getShipmentLabelPdfPath = (shipmentId: string) =>
+  `/shipments/${encodeURIComponent(shipmentId)}/label.pdf`
 
 export const getAuditLogs = (params?: {
   shipment_id?: string
@@ -221,7 +330,7 @@ export const getAuditLogs = (params?: {
 export const importDelhiveryCsv = (payload: {
   csv_text: string
   filename: string
-  actor: string
+  actor?: string
   auto_assign_batches: boolean
 }) =>
   request<DelhiveryImportResult>('/integrations/delhivery/import', {
@@ -229,7 +338,7 @@ export const importDelhiveryCsv = (payload: {
     body: JSON.stringify(payload),
   })
 
-export function getDelhiveryExportUrl(params?: {
+export function getDelhiveryExportPath(params?: {
   batch_id?: string
   state?: string
   include_history?: boolean
@@ -243,7 +352,7 @@ export function getDelhiveryExportUrl(params?: {
   }
   if (params?.template_only) qs.set('template_only', 'true')
   const qStr = qs.toString()
-  return `${API}/integrations/delhivery/export${qStr ? `?${qStr}` : ''}`
+  return `/integrations/delhivery/export${qStr ? `?${qStr}` : ''}`
 }
 
 export const getRecommendations = (params?: {
@@ -263,15 +372,39 @@ export const getRecommendations = (params?: {
   return request<Recommendation[]>(`/recommendations${qStr ? `?${qStr}` : ''}`)
 }
 
-export const generateRecommendations = (actor = 'decision_engine') =>
-  request<Recommendation[]>('/recommendations/generate', {
-    method: 'POST',
-    body: JSON.stringify({ actor }),
+export const generateRecommendations = (opts?: { actor?: string; mode?: 'hybrid' | 'rule' }) =>
+  request<Recommendation[]>(
+    `/recommendations/generate?mode=${encodeURIComponent(opts?.mode ?? 'hybrid')}`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ actor: opts?.actor, mode: opts?.mode ?? 'hybrid' }),
+    }
+  )
+
+export const getShipmentDecisionFlow = (shipmentId: string, mode: 'hybrid' | 'rule' = 'hybrid') =>
+  request<ShipmentDecisionFlow>(
+    `/shipments/${encodeURIComponent(shipmentId)}/decision-flow?mode=${encodeURIComponent(mode)}`
+  )
+
+export const updateCustomerSchedule = (
+  customerId: string,
+  payload: {
+    customer_type?: string
+    receiving_days?: number[]
+    sunday_delivery_allowed?: boolean
+    accepts_early_delivery?: string
+    preferred_time_window?: string
+    accepts_heavy_deliveries?: boolean
+  }
+) =>
+  request<ShipmentDetail['customer']>(`/customers/${encodeURIComponent(customerId)}/schedule`, {
+    method: 'PATCH',
+    body: JSON.stringify(payload),
   })
 
 export const applyRecommendation = (
   recommendationId: string,
-  payload: { actor: string; override_action?: string; override_reason?: string }
+  payload: { actor?: string; override_action?: string; override_reason?: string }
 ) =>
   request<{ recommendation_id: string; status: string; lifecycle_state: string }>(
     `/recommendations/${encodeURIComponent(recommendationId)}/apply`,
@@ -288,7 +421,7 @@ export const getContacts = (params?: { shipment_id?: string; limit?: number }) =
 export const simulateContact = (payload: {
   shipment_id: string
   channel: string
-  actor: string
+  actor?: string
   forced_response?: string
 }) =>
   request<CustomerContact>('/contacts/simulate', {
@@ -298,7 +431,7 @@ export const simulateContact = (payload: {
 
 export const simulateBatchContacts = (payload: {
   channel: string
-  actor: string
+  actor?: string
   limit?: number
 }) =>
   request<CustomerContact[]>('/contacts/simulate-batch', {
@@ -336,7 +469,7 @@ export const runCVInspection = (payload: {
   damage_flags?: string[]
   simulated_condition?: string
   auto_hold_if_damaged?: boolean
-  actor: string
+  actor?: string
 }) =>
   request<CVInspection>('/advanced/cv/inspect', {
     method: 'POST',

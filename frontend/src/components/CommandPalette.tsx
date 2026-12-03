@@ -36,7 +36,7 @@ export function CommandPalette({
 
   const items = useMemo<CommandItem[]>(() => {
     const q = query.trim().toLowerCase()
-    const navItems: CommandItem[] = [
+    const allNav: CommandItem[] = [
       {
         id: 'nav-ops',
         group: 'WORKSPACE',
@@ -72,7 +72,10 @@ export function CommandPalette({
         meta: 'Delivery probability model, AI recommendations & customer outreach simulator',
         path: '/analytics',
       },
-    ].filter((item) => !q || item.label.toLowerCase().includes(q) || item.meta.toLowerCase().includes(q))
+    ]
+    const navItems = allNav.filter(
+      (item) => !q || item.label.toLowerCase().includes(q) || item.meta.toLowerCase().includes(q)
+    )
 
     const batchItems: CommandItem[] = (batchesQ.data ?? [])
       .filter((b) => !q || b.batch_id.toLowerCase().includes(q) || b.status.toLowerCase().includes(q))

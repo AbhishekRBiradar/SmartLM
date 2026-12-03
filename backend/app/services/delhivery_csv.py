@@ -257,21 +257,19 @@ def _derive_payment(row: dict[str, str]) -> tuple[str, int]:
 
 def _derive_lifecycle_state(row: dict[str, str]) -> str:
     status_text = f"{row.get('Current Status', '')} {row.get('Status Type', '')} {row.get('Remarks', '')}".lower()
-    if _is_truthy(row.get("Delivered")) or "delivered" in status_text:
+    if _is_truthy(row.get("Delivered")) or re.search(r"\bdelivered\b", status_text):
         return "DELIVERED"
-    if _is_truthy(row.get("Dispatched")) or "dispatched" in status_text or "out for delivery" in status_text:
+    if _is_truthy(row.get("Dispatched")) or re.search(r"\bdispatched\b", status_text) or "out for delivery" in status_text:
         return "DISPATCHED"
     if (
         _is_truthy(row.get("RTO"))
         or _is_truthy(row.get("Returned"))
         or _is_truthy(row.get("Canceled"))
         or _is_truthy(row.get("DTO"))
-        or "rto" in status_text
-        or "hold" in status_text
-        or "cancel" in status_text
+        or re.search(r"\b(?:rto|hold|held|cancel|canceled|cancelled)\b", status_text)
     ):
         return "HELD"
-    if "block" in status_text:
+    if re.search(r"\b(?:block|blocked)\b", status_text):
         return "DISPATCH_BLOCKED"
     return "AT_HUB"
 
@@ -281,8 +279,17 @@ def _derive_customer(db: Session, row: dict[str, str]) -> Customer:
     pin_digits = re.sub(r"\D", "", row.get("PIN", ""))[:6]
     pincode = pin_digits.ljust(6, "0") if pin_digits else "000000"
     type_hint = f"{row.get('Type', '')} {row.get('Address Specific', '')} {row.get('Shipment Type', '')}".lower()
-    is_b2b = any(k in type_hint for k in ("b2b", "office", "commercial", "warehouse", "store"))
-    ctype = "B2B" if is_b2b else "B2C"
+    if "b2brc" in type_hint:
+        ctype = "B2BRC"
+    elif "b2bc" in type_hint:
+        ctype = "B2BC"
+    elif "b2br" in type_hint:
+        ctype = "B2BR"
+    elif any(k in type_hint for k in ("b2b", "office", "commercial", "warehouse", "store")):
+        ctype = "B2B"
+    else:
+        ctype = "B2C"
+    is_b2b = ctype != "B2C"
 
     digest = hashlib.sha1(f"{client.lower()}|{pincode}".encode()).hexdigest()[:12].upper()
     customer_id = f"DLV-{digest}"
@@ -290,15 +297,18 @@ def _derive_customer(db: Session, row: dict[str, str]) -> Customer:
     if existing:
         return existing
 
+    rec_days = [0, 1, 2, 3, 4, 5] if ctype == "B2BR" else ([0, 1, 2, 3, 4] if is_b2b else [0, 1, 2, 3, 4, 5, 6])
     customer = Customer(
         customer_id=customer_id,
         name=client,
         customer_type=ctype,
         pincode=pincode,
         address_type="commercial" if is_b2b else "residential",
-        receiving_days=[0, 1, 2, 3, 4] if is_b2b else [0, 1, 2, 3, 4, 5, 6],
+        receiving_days=rec_days,
         accepts_early_delivery="unknown",
         preferred_time_window="business_hours" if is_b2b else "any",
+        sunday_delivery_allowed=(6 in rec_days),
+        accepts_heavy_deliveries=True,
         persona="delhivery_csv",
     )
     db.add(customer)
@@ -325,6 +335,7 @@ def _ensure_batch(db: Session, raw_batch: str, row: dict[str, str], default_date
         cut_off_time=cutoff_hhmm,
         status="open",
         validation_status="pending",
+        bag_seal_no=(row.get("Bag seal no") or None),
     )
     db.add(batch)
     db.flush()
@@ -424,7 +435,9 @@ def import_delhivery_csv(
         size = _derive_size(weight_kg)
         contents_hint = f"{primary.get('Package Contents', '')} {primary.get('Shipment Type', '')}".lower()
         shipment_type = (
-            "fragile"
+            "heavy"
+            if size == "bulky" or weight_kg >= 15.0 or "heavy" in contents_hint
+            else "fragile"
             if "fragile" in contents_hint
             else "high_value"
             if order_value >= 5000
@@ -457,6 +470,8 @@ def import_delhivery_csv(
             shipment.expected_box_count = max(shipment.expected_box_count, expected_boxes)
             shipment.external_source = "delhivery_csv"
             shipment.external_payload = primary
+            if primary.get("Bag seal no"):
+                shipment.bag_seal_no = primary["Bag seal no"][:64]
             if derived_state in {"DELIVERED", "DISPATCHED"} or (
                 not shipment.split_authorized
                 and shipment.lifecycle_state not in {"HELD", "SPLIT_DISPATCHED", "DELIVERED"}
@@ -482,6 +497,7 @@ def import_delhivery_csv(
                 lifecycle_state=derived_state,
                 external_source="delhivery_csv",
                 external_payload=primary,
+                bag_seal_no=(primary.get("Bag seal no") or None),
             )
             db.add(shipment)
             db.flush()
@@ -733,6 +749,7 @@ def export_delhivery_csv(
             row["NSL Current Code"] = row["NSL Current Code"] or ops["nsl_current_code"]
             row["Remarks"] = row["Remarks"] or ops["remarks"]
             row["Dispatch Num"] = s.dispatch_batch_id or row["Dispatch Num"]
+            row["Bag seal no"] = s.bag_seal_no or row["Bag seal no"]
             row["Current Status"] = ops["current_status"]
             row["Status Type"] = ops["status_type"]
             row["Action Remark"] = s.hold_reason or s.split_reason or row["Action Remark"]

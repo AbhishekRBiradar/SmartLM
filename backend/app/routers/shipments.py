@@ -1,13 +1,17 @@
 from datetime import timedelta
 from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi.responses import Response
 from sqlalchemy.orm import Session, joinedload
 from app.clock import get_today
 from app.database import get_db
-from app.models import Customer, Shipment, ShipmentPiece
+from app.models import Customer, Shipment, ShipmentPiece, User
+from app.services.auth import get_current_user, require_roles
+from app.services.pdf_export import generate_shipment_label_pdf
 from app.schemas import (
     AddPieceRequest,
     CreateShipmentRequest,
     CustomerOption,
+    CustomerSummary,
     HardHoldRequest,
     PieceOut,
     ReleaseHoldRequest,
@@ -16,12 +20,15 @@ from app.schemas import (
     SplitDispatchRequest,
     StateTransitionRequest,
     SyncBoxCountRequest,
+    UpdateCustomerScheduleRequest,
 )
+from app.services.audit import record_audit
 from app.services.dispatch import (
     apply_hard_hold,
     authorize_split_dispatch,
     release_hard_hold,
 )
+from app.services.shipment_rules import ALL_SEGMENTS
 from app.services.shipment_queries import (
     add_child_piece,
     create_shipment_with_pieces,
@@ -55,8 +62,63 @@ def _load_shipment_or_404(db: Session, shipment_id: str, *, with_relations: bool
 
 
 @router.get("/customers", response_model=list[CustomerOption])
-def list_customers(limit: int = Query(default=50, ge=1, le=200), db: Session = Depends(get_db)):
+def list_customers(
+    limit: int = Query(default=50, ge=1, le=200),
+    _: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
     return db.query(Customer).order_by(Customer.customer_id.asc()).limit(limit).all()
+
+
+@router.patch("/customers/{customer_id}/schedule", response_model=CustomerSummary)
+def update_customer_schedule(
+    customer_id: str,
+    payload: UpdateCustomerScheduleRequest,
+    current_user: User = Depends(require_roles("supervisor", "admin")),
+    db: Session = Depends(get_db),
+):
+    cust = db.query(Customer).filter(Customer.customer_id == customer_id).first()
+    if not cust:
+        raise HTTPException(status_code=404, detail="Customer not found")
+
+    if payload.customer_type is not None:
+        seg = payload.customer_type.strip().upper()
+        if seg not in ALL_SEGMENTS:
+            raise HTTPException(status_code=400, detail=f"customer_type must be one of {list(ALL_SEGMENTS)}")
+        cust.customer_type = seg
+        cust.address_type = "commercial" if seg != "B2C" else "residential"
+    if payload.receiving_days is not None:
+        cust.receiving_days = sorted({int(d) for d in payload.receiving_days if 0 <= int(d) <= 6})
+    if payload.sunday_delivery_allowed is not None:
+        cust.sunday_delivery_allowed = bool(payload.sunday_delivery_allowed)
+        days = list(cust.receiving_days or [])
+        if cust.sunday_delivery_allowed and 6 not in days:
+            days.append(6)
+        elif not cust.sunday_delivery_allowed and 6 in days:
+            days = [d for d in days if d != 6]
+        cust.receiving_days = sorted(days)
+    if payload.accepts_early_delivery is not None:
+        cust.accepts_early_delivery = payload.accepts_early_delivery.strip().lower()
+    if payload.preferred_time_window is not None:
+        cust.preferred_time_window = payload.preferred_time_window.strip().lower()
+    if payload.accepts_heavy_deliveries is not None:
+        cust.accepts_heavy_deliveries = bool(payload.accepts_heavy_deliveries)
+
+    record_audit(
+        db,
+        actor=current_user.username,
+        supervisor_action="CUSTOMER_SCHEDULE_UPDATED",
+        details={
+            "customer_id": cust.customer_id,
+            "customer_type": cust.customer_type,
+            "receiving_days": cust.receiving_days,
+            "sunday_delivery_allowed": cust.sunday_delivery_allowed,
+            "accepts_heavy_deliveries": cust.accepts_heavy_deliveries,
+        },
+    )
+    db.commit()
+    db.refresh(cust)
+    return cust
 
 
 @router.get("/shipments", response_model=list[ShipmentListItem])
@@ -71,6 +133,7 @@ def list_shipments(
     aging_min: int | None = Query(default=None, ge=0),
     limit: int = Query(default=100, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
+    _: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     q = db.query(Shipment).options(joinedload(Shipment.customer))
@@ -103,7 +166,11 @@ def list_shipments(
 
 
 @router.post("/shipments", response_model=ShipmentDetail, status_code=201)
-def create_shipment(payload: CreateShipmentRequest, db: Session = Depends(get_db)):
+def create_shipment(
+    payload: CreateShipmentRequest,
+    current_user: User = Depends(require_roles("supervisor", "admin")),
+    db: Session = Depends(get_db),
+):
     s = create_shipment_with_pieces(
         db,
         master_awb=payload.master_awb,
@@ -119,13 +186,12 @@ def create_shipment(payload: CreateShipmentRequest, db: Session = Depends(get_db
         shipment_size=payload.shipment_size,
         weight_kg=payload.weight_kg,
         expected_box_count=payload.expected_box_count,
-        actor=payload.actor,
+        actor=current_user.username,
     )
-    return get_shipment(s.shipment_id, db=db)
+    return _build_shipment_detail(db, s.shipment_id)
 
 
-@router.get("/shipments/{shipment_id}", response_model=ShipmentDetail)
-def get_shipment(shipment_id: str, db: Session = Depends(get_db)):
+def _build_shipment_detail(db: Session, shipment_id: str) -> dict:
     s = _load_shipment_or_404(db, shipment_id, with_relations=True)
     item = shipment_to_list_item(db, s)
     ordered_pieces = sorted(s.pieces, key=lambda p: p.piece_number)
@@ -162,8 +228,35 @@ def get_shipment(shipment_id: str, db: Session = Depends(get_db)):
     return item
 
 
+@router.get("/shipments/{shipment_id}", response_model=ShipmentDetail)
+def get_shipment(
+    shipment_id: str,
+    _: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    return _build_shipment_detail(db, shipment_id)
+
+
+@router.get("/shipments/{shipment_id}/label.pdf")
+def export_shipment_label_pdf(
+    shipment_id: str,
+    _: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    pdf_bytes, filename = generate_shipment_label_pdf(db, shipment_id)
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
 @router.get("/shipments/{shipment_id}/pieces", response_model=list[PieceOut])
-def list_shipment_pieces(shipment_id: str, db: Session = Depends(get_db)):
+def list_shipment_pieces(
+    shipment_id: str,
+    _: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
     _load_shipment_or_404(db, shipment_id)
     return (
         db.query(ShipmentPiece)
@@ -174,19 +267,29 @@ def list_shipment_pieces(shipment_id: str, db: Session = Depends(get_db)):
 
 
 @router.post("/shipments/{shipment_id}/pieces", response_model=PieceOut, status_code=201)
-def create_shipment_piece(shipment_id: str, payload: AddPieceRequest, db: Session = Depends(get_db)):
+def create_shipment_piece(
+    shipment_id: str,
+    payload: AddPieceRequest,
+    current_user: User = Depends(require_roles("supervisor", "admin")),
+    db: Session = Depends(get_db),
+):
     s = _load_shipment_or_404(db, shipment_id)
-    return add_child_piece(db, s, child_awb=payload.child_awb, actor=payload.actor)
+    return add_child_piece(db, s, child_awb=payload.child_awb, actor=current_user.username)
 
 
 @router.put("/shipments/{shipment_id}/expected-boxes", response_model=list[PieceOut])
-def update_expected_boxes(shipment_id: str, payload: SyncBoxCountRequest, db: Session = Depends(get_db)):
+def update_expected_boxes(
+    shipment_id: str,
+    payload: SyncBoxCountRequest,
+    current_user: User = Depends(require_roles("supervisor", "admin")),
+    db: Session = Depends(get_db),
+):
     s = _load_shipment_or_404(db, shipment_id)
     return sync_expected_box_count(
         db,
         s,
         expected_box_count=payload.expected_box_count,
-        actor=payload.actor,
+        actor=current_user.username,
     )
 
 
@@ -194,17 +297,18 @@ def update_expected_boxes(shipment_id: str, payload: SyncBoxCountRequest, db: Se
 def delete_shipment_piece(
     shipment_id: str,
     piece_id: str,
-    actor: str = Query(default="supervisor"),
+    current_user: User = Depends(require_roles("supervisor", "admin")),
     db: Session = Depends(get_db),
 ):
     s = _load_shipment_or_404(db, shipment_id)
-    remove_child_piece(db, s, piece_id, actor=actor)
+    remove_child_piece(db, s, piece_id, actor=current_user.username)
 
 
 @router.post("/shipments/{shipment_id}/transition", response_model=ShipmentDetail)
 def transition_shipment_state(
     shipment_id: str,
     payload: StateTransitionRequest,
+    current_user: User = Depends(require_roles("supervisor", "admin")),
     db: Session = Depends(get_db),
 ):
     s = _load_shipment_or_404(db, shipment_id)
@@ -212,60 +316,63 @@ def transition_shipment_state(
         db,
         s,
         payload.target_state,
-        actor=payload.actor,
+        actor=current_user.username,
         reason=payload.reason,
         action="STATE_TRANSITION",
     )
     db.commit()
-    return get_shipment(shipment_id, db=db)
+    return _build_shipment_detail(db, shipment_id)
 
 
 @router.post("/shipments/{shipment_id}/hard-hold", response_model=ShipmentDetail)
 def hard_hold_shipment(
     shipment_id: str,
     payload: HardHoldRequest,
+    current_user: User = Depends(require_roles("supervisor", "admin")),
     db: Session = Depends(get_db),
 ):
     s = _load_shipment_or_404(db, shipment_id)
     apply_hard_hold(
         db,
         s,
-        actor=payload.actor,
+        actor=current_user.username,
         reason=payload.reason,
         hold_days=payload.hold_days,
         hold_until=payload.hold_until,
     )
-    return get_shipment(shipment_id, db=db)
+    return _build_shipment_detail(db, shipment_id)
 
 
 @router.post("/shipments/{shipment_id}/release-hold", response_model=ShipmentDetail)
 def release_hold_shipment(
     shipment_id: str,
     payload: ReleaseHoldRequest,
+    current_user: User = Depends(require_roles("supervisor", "admin")),
     db: Session = Depends(get_db),
 ):
     s = _load_shipment_or_404(db, shipment_id)
     release_hard_hold(
         db,
         s,
-        actor=payload.actor,
+        actor=current_user.username,
         reason=payload.reason,
         target_state=payload.target_state,
     )
-    return get_shipment(shipment_id, db=db)
+    return _build_shipment_detail(db, shipment_id)
 
 
 @router.post("/shipments/{shipment_id}/split-dispatch", response_model=ShipmentDetail)
 def split_dispatch_shipment(
     shipment_id: str,
     payload: SplitDispatchRequest,
+    current_user: User = Depends(require_roles("supervisor", "admin")),
     db: Session = Depends(get_db),
 ):
     s = _load_shipment_or_404(db, shipment_id)
     authorize_split_dispatch(
         db,
         s,
-        actor=payload.actor,
+        actor=current_user.username,
         override_reason=payload.override_reason,
     )
-    return get_shipment(shipment_id, db=db)
+    return _build_shipment_detail(db, shipment_id)

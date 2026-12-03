@@ -7,6 +7,8 @@ class CustomerOption(BaseModel):
     name: str
     customer_type: str
     pincode: str
+    sunday_delivery_allowed: bool | None = None
+    accepts_heavy_deliveries: bool = True
     model_config = ConfigDict(from_attributes=True)
 
 
@@ -18,7 +20,18 @@ class CustomerSummary(BaseModel):
     receiving_days: list[int]
     accepts_early_delivery: str
     preferred_time_window: str
+    sunday_delivery_allowed: bool | None = None
+    accepts_heavy_deliveries: bool = True
     model_config = ConfigDict(from_attributes=True)
+
+
+class UpdateCustomerScheduleRequest(BaseModel):
+    customer_type: str | None = None
+    receiving_days: list[int] | None = None
+    sunday_delivery_allowed: bool | None = None
+    accepts_early_delivery: str | None = None
+    preferred_time_window: str | None = None
+    accepts_heavy_deliveries: bool | None = None
 
 
 class PieceOut(BaseModel):
@@ -56,6 +69,8 @@ class ShipmentListItem(BaseModel):
     hold_reason: str | None = None
     split_authorized: bool = False
     split_dispatched_boxes: int | None = None
+    assigned_rider: str | None = None
+    bag_seal_no: str | None = None
     external_source: str = "synthetic"
     city: str = "Bengaluru"
     region: str = "S"
@@ -118,40 +133,40 @@ class CreateShipmentRequest(BaseModel):
     shipment_size: str = "small"
     weight_kg: float = Field(default=1.0, gt=0)
     expected_box_count: int = Field(default=1, ge=1, le=50)
-    actor: str = "supervisor"
+    actor: str | None = None
 
 
 class AddPieceRequest(BaseModel):
     child_awb: str | None = None
-    actor: str = "supervisor"
+    actor: str | None = None
 
 
 class SyncBoxCountRequest(BaseModel):
     expected_box_count: int = Field(ge=1, le=50)
-    actor: str = "supervisor"
+    actor: str | None = None
 
 
 class StateTransitionRequest(BaseModel):
     target_state: str
-    actor: str = Field(min_length=1, max_length=120)
+    actor: str | None = Field(default=None, max_length=120)
     reason: str | None = None
 
 
 class HardHoldRequest(BaseModel):
-    actor: str = Field(min_length=1, max_length=120)
+    actor: str | None = Field(default=None, max_length=120)
     reason: str = Field(min_length=3, max_length=500)
     hold_days: int = Field(default=1, ge=1)
     hold_until: date | None = None
 
 
 class ReleaseHoldRequest(BaseModel):
-    actor: str = Field(min_length=1, max_length=120)
+    actor: str | None = Field(default=None, max_length=120)
     reason: str = Field(min_length=2, max_length=500)
     target_state: str = "AT_HUB"
 
 
 class SplitDispatchRequest(BaseModel):
-    actor: str = Field(min_length=1, max_length=120)
+    actor: str | None = Field(default=None, max_length=120)
     override_reason: str = Field(min_length=3, max_length=500)
 
 
@@ -160,26 +175,28 @@ class CreateBatchRequest(BaseModel):
     hub_id: str | None = None
     dispatch_date: date | None = None
     cut_off_time: str = "09:00"
-    actor: str = "supervisor"
+    default_rider_id: str | None = None
+    bag_seal_no: str | None = None
+    actor: str | None = None
 
 
 class AssignShipmentsRequest(BaseModel):
     shipment_ids: list[str]
-    actor: str = "supervisor"
+    actor: str | None = None
 
 
 class ScanBarcodeRequest(BaseModel):
     barcode: str = Field(min_length=1, max_length=80)
-    actor: str = "scanner"
+    actor: str | None = None
 
 
 class ResolveAnomalyRequest(BaseModel):
-    actor: str = Field(min_length=1, max_length=120)
+    actor: str | None = Field(default=None, max_length=120)
     reason: str = Field(min_length=2, max_length=500)
 
 
 class CloseBatchRequest(BaseModel):
-    actor: str = Field(min_length=1, max_length=120)
+    actor: str | None = Field(default=None, max_length=120)
     override_reason: str | None = None
     force_override: bool = False
 
@@ -221,12 +238,16 @@ class BatchShipmentItemOut(BaseModel):
     customer_name: str
     pincode: str
     payment_mode: str
+    cod_amount: int = 0
+    order_value: int = 0
     lifecycle_state: str
     pieces_scanned: int
     pieces_expected: int
     missing_barcodes: list[str]
     split_authorized: bool
     split_reason: str | None
+    assigned_rider: str | None = None
+    bag_seal_no: str | None = None
     pieces: list[PieceOut]
 
 
@@ -240,6 +261,8 @@ class BatchSummaryOut(BaseModel):
     closed_at: datetime | None
     override_reason: str | None
     override_by: str | None
+    default_rider_id: str | None = None
+    bag_seal_no: str | None = None
     shipment_count: int
     total_expected_pieces: int
     total_scanned_pieces: int
@@ -280,7 +303,7 @@ class AuditLogOut(BaseModel):
 class DelhiveryCsvImportRequest(BaseModel):
     csv_text: str = Field(min_length=1)
     filename: str = "delhivery.csv"
-    actor: str = Field(default="supervisor", min_length=1, max_length=120)
+    actor: str | None = Field(default=None, max_length=120)
     auto_assign_batches: bool = True
 
 
@@ -309,8 +332,12 @@ class RecommendationOut(BaseModel):
     readiness_score: int
     urgency: str
     predicted_probability: float | None
+    rto_probability: float | None = None
+    rto_risk_tier: str | None = None
     action: str
     reason_codes: list[str]
+    decision_summary: str | None = None
+    evidence: dict | None = None
     hold_until: date | None
     aging_category: str
     scorer_type: str
@@ -319,11 +346,19 @@ class RecommendationOut(BaseModel):
 
 
 class GenerateRecommendationsRequest(BaseModel):
-    actor: str = "decision_engine"
+    actor: str | None = None
+    mode: str = "hybrid"
+
+
+class AnalyticsOverviewOut(BaseModel):
+    model: dict
+    rto_model: dict | None = None
+    cv_benchmark: dict | None = None
+    active_summary: dict
 
 
 class ApplyRecommendationRequest(BaseModel):
-    actor: str = Field(min_length=1, max_length=120)
+    actor: str | None = Field(default=None, max_length=120)
     override_action: str | None = None
     override_reason: str | None = None
 
@@ -343,20 +378,15 @@ class CustomerContactOut(BaseModel):
 class SimulateContactRequest(BaseModel):
     shipment_id: str
     channel: str = "whatsapp"
-    actor: str = "customer_sim"
+    actor: str | None = None
     forced_response: str | None = None
     requested_date: date | None = None
 
 
 class SimulateBatchContactsRequest(BaseModel):
     channel: str = "whatsapp"
-    actor: str = "customer_sim"
+    actor: str | None = None
     limit: int = Field(default=15, ge=1, le=100)
-
-
-class AnalyticsOverviewOut(BaseModel):
-    model: dict
-    active_summary: dict
 
 
 class AgingQueueOut(BaseModel):
@@ -386,7 +416,7 @@ class CVInspectRequest(BaseModel):
     damage_flags: list[str] = Field(default_factory=list)
     simulated_condition: str | None = None
     auto_hold_if_damaged: bool = True
-    actor: str = Field(default="cv_inspector", min_length=1, max_length=120)
+    actor: str | None = Field(default=None, max_length=120)
 
 
 class CVInspectionOut(BaseModel):
@@ -402,8 +432,52 @@ class CVInspectionOut(BaseModel):
     condition_grade: str
     detected_flags: list[str]
     barcode_detected: str | None
+    analysis_mode: str = "pixel_baseline"
+    damage_probability: float | None = None
+    pixel_features: dict | None = None
     notes: str | None
     inspector: str
     inspected_at: datetime
     auto_held: bool = False
     resulting_state: str
+
+
+class ShipmentManifestAssign(BaseModel):
+    shipment_id: str
+    assigned_rider: str | None = Field(default=None, max_length=36)
+    bag_seal_no: str | None = Field(default=None, max_length=64)
+
+
+class UpdateBatchManifestRequest(BaseModel):
+    default_rider_id: str | None = Field(default=None, max_length=36)
+    bag_seal_no: str | None = Field(default=None, max_length=64)
+    shipment_updates: list[ShipmentManifestAssign] = Field(default_factory=list)
+
+
+class LoginRequest(BaseModel):
+    username: str = Field(min_length=2, max_length=80)
+    password: str = Field(min_length=3, max_length=128)
+
+
+class UserOut(BaseModel):
+    user_id: str
+    username: str
+    full_name: str
+    role: str
+    is_active: bool
+    created_at: datetime
+    model_config = ConfigDict(from_attributes=True)
+
+
+class TokenOut(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+    expires_in: int
+    user: UserOut
+
+
+class CreateUserRequest(BaseModel):
+    username: str = Field(min_length=3, max_length=80)
+    full_name: str = Field(min_length=2, max_length=120)
+    role: str = "scanner"
+    password: str = Field(min_length=6, max_length=128)

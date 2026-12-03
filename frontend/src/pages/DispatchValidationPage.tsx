@@ -8,9 +8,12 @@ import {
   Download,
   Lock,
   Plus,
+  Printer,
+  Save,
   ScanBarcode,
   ShieldAlert,
   Split,
+  Tag,
   Trash2,
   X,
 } from 'lucide-react'
@@ -18,19 +21,24 @@ import {
   assignBatchShipments,
   closeBatch,
   createBatch,
+  downloadAuthenticatedFile,
   getAuditLogs,
   getBatchDetail,
   getBatches,
-  getDelhiveryExportUrl,
+  getBatchLabelsPdfPath,
+  getBatchManifestPdfPath,
+  getDelhiveryExportPath,
   getShipments,
   hardHoldShipment,
   removeBatchShipment,
   resolveScanAnomaly,
   scanBatchBarcode,
   splitDispatchShipment,
+  updateBatchManifest,
   validateBatch,
 } from '../api'
 import { AnimatedNumber } from '../components/AnimatedNumber'
+import { useAuth } from '../components/AuthContext'
 import { stateBadgeClass } from '../components/ShipmentInspector'
 import { useToast } from '../components/ToastContext'
 import type { BoxScan } from '../types'
@@ -46,17 +54,21 @@ function scanOutcomeClass(outcome: string): string {
 export default function DispatchValidationPage() {
   const qc = useQueryClient()
   const { pushToast } = useToast()
+  const { user, canSupervise } = useAuth()
   const [searchParams, setSearchParams] = useSearchParams()
   const urlBatch = searchParams.get('batch') || ''
 
   const [selectedBatchId, setSelectedBatchId] = useState(urlBatch)
-  const [actor, setActor] = useState('supervisor.ops')
   const [barcode, setBarcode] = useState('')
   const [lastScan, setLastScan] = useState<BoxScan | null>(null)
   const [scanPulse, setScanPulse] = useState(0)
   const [overrideReason, setOverrideReason] = useState('')
   const [resolveNote, setResolveNote] = useState<Record<string, string>>({})
   const [assignId, setAssignId] = useState('')
+  const [defaultRiderInput, setDefaultRiderInput] = useState<string | null>(null)
+  const [batchSealInput, setBatchSealInput] = useState<string | null>(null)
+  const [rowRiderEdits, setRowRiderEdits] = useState<Record<string, string>>({})
+  const [rowSealEdits, setRowSealEdits] = useState<Record<string, string>>({})
   const [modalPrompt, setModalPrompt] = useState<{
     mode: 'hold' | 'split'
     shipmentId: string
@@ -98,10 +110,12 @@ export default function DispatchValidationPage() {
   }
 
   const createBatchMut = useMutation({
-    mutationFn: () => createBatch({ actor }),
+    mutationFn: () => createBatch({}),
     onSuccess: (created) => {
       setSelectedBatchId(created.batch_id)
       setSearchParams({ batch: created.batch_id })
+      setDefaultRiderInput(null)
+      setBatchSealInput(null)
       invalidate()
       pushToast({
         tone: 'success',
@@ -114,7 +128,7 @@ export default function DispatchValidationPage() {
   })
 
   const scanMut = useMutation({
-    mutationFn: (code: string) => scanBatchBarcode(activeBatchId, { barcode: code, actor }),
+    mutationFn: (code: string) => scanBatchBarcode(activeBatchId, { barcode: code }),
     onSuccess: (scan) => {
       setLastScan(scan)
       setScanPulse((n) => n + 1)
@@ -136,7 +150,7 @@ export default function DispatchValidationPage() {
   })
 
   const validateMut = useMutation({
-    mutationFn: () => validateBatch(activeBatchId, actor),
+    mutationFn: () => validateBatch(activeBatchId),
     onSuccess: (res) => {
       invalidate()
       pushToast({
@@ -154,7 +168,6 @@ export default function DispatchValidationPage() {
   const closeMut = useMutation({
     mutationFn: () =>
       closeBatch(activeBatchId, {
-        actor,
         override_reason: overrideReason.trim() || undefined,
         force_override: Boolean(overrideReason.trim()),
       }),
@@ -175,7 +188,7 @@ export default function DispatchValidationPage() {
 
   const assignMut = useMutation({
     mutationFn: (shipmentId: string) =>
-      assignBatchShipments(activeBatchId, { shipment_ids: [shipmentId], actor }),
+      assignBatchShipments(activeBatchId, { shipment_ids: [shipmentId] }),
     onSuccess: () => {
       setAssignId('')
       invalidate()
@@ -186,7 +199,7 @@ export default function DispatchValidationPage() {
   })
 
   const unassignMut = useMutation({
-    mutationFn: (shipmentId: string) => removeBatchShipment(activeBatchId, shipmentId, actor),
+    mutationFn: (shipmentId: string) => removeBatchShipment(activeBatchId, shipmentId),
     onSuccess: () => {
       invalidate()
       pushToast({ tone: 'info', title: `Removed load from ${activeBatchId}` })
@@ -197,7 +210,7 @@ export default function DispatchValidationPage() {
 
   const resolveMut = useMutation({
     mutationFn: ({ scanId, reason }: { scanId: string; reason: string }) =>
-      resolveScanAnomaly(activeBatchId, scanId, { actor, reason }),
+      resolveScanAnomaly(activeBatchId, scanId, { reason }),
     onSuccess: (scan) => {
       invalidate()
       pushToast({
@@ -210,18 +223,36 @@ export default function DispatchValidationPage() {
       pushToast({ tone: 'error', title: 'Resolution failed', detail: e.message }),
   })
 
+  const manifestMut = useMutation({
+    mutationFn: (payload: {
+      default_rider_id?: string
+      bag_seal_no?: string
+      shipment_updates?: { shipment_id: string; assigned_rider?: string; bag_seal_no?: string }[]
+    }) => updateBatchManifest(activeBatchId, payload),
+    onSuccess: () => {
+      setDefaultRiderInput(null)
+      setBatchSealInput(null)
+      invalidate()
+      pushToast({
+        tone: 'success',
+        title: 'Manifest rider & bag seal updated',
+        detail: `Run-sheet PDF grouping synced for ${activeBatchId}.`,
+      })
+    },
+    onError: (e: Error) =>
+      pushToast({ tone: 'error', title: 'Manifest update denied', detail: e.message }),
+  })
+
   const modalActionMut = useMutation({
     mutationFn: async () => {
       if (!modalPrompt) return
       if (modalPrompt.mode === 'hold') {
         await hardHoldShipment(modalPrompt.shipmentId, {
-          actor,
           reason: modalReason,
           hold_days: modalHoldDays,
         })
       } else {
         await splitDispatchShipment(modalPrompt.shipmentId, {
-          actor,
           override_reason: modalReason,
         })
       }
@@ -278,12 +309,9 @@ export default function DispatchValidationPage() {
           </p>
         </div>
         <div className="head-actions">
-          <input
-            className="input-sm"
-            value={actor}
-            onChange={(e) => setActor(e.target.value)}
-            placeholder="Supervisor actor"
-          />
+          <span className="mono-chip">
+            {user?.username ?? '—'} · {user?.role.toUpperCase() ?? 'USER'}
+          </span>
           <select
             className="select-sm"
             value={activeBatchId}
@@ -291,6 +319,10 @@ export default function DispatchValidationPage() {
               setSelectedBatchId(e.target.value)
               setSearchParams({ batch: e.target.value })
               setLastScan(null)
+              setDefaultRiderInput(null)
+              setBatchSealInput(null)
+              setRowRiderEdits({})
+              setRowSealEdits({})
             }}
           >
             {(batchesQ.data ?? []).map((b) => (
@@ -300,22 +332,61 @@ export default function DispatchValidationPage() {
             ))}
           </select>
           {activeBatchId && (
-            <a
-              className="btn"
-              href={getDelhiveryExportUrl({ batch_id: activeBatchId, include_history: true })}
-              download
-            >
-              <Download size={14} /> Export Batch CSV
-            </a>
+            <>
+              <button
+                type="button"
+                className="btn"
+                onClick={() =>
+                  void downloadAuthenticatedFile(
+                    getDelhiveryExportPath({ batch_id: activeBatchId, include_history: true }),
+                    `smartlm_${activeBatchId.toLowerCase()}_delhivery.csv`
+                  ).catch((err: Error) =>
+                    pushToast({ tone: 'error', title: 'CSV export failed', detail: err.message })
+                  )
+                }
+              >
+                <Download size={14} /> Batch CSV
+              </button>
+              <button
+                type="button"
+                className="btn"
+                onClick={() =>
+                  void downloadAuthenticatedFile(
+                    getBatchManifestPdfPath(activeBatchId),
+                    `smartlm_${activeBatchId.toLowerCase()}_manifest.pdf`
+                  ).catch((err: Error) =>
+                    pushToast({ tone: 'error', title: 'Run-sheet PDF failed', detail: err.message })
+                  )
+                }
+              >
+                <Printer size={14} /> Run-Sheet (PDF)
+              </button>
+              <button
+                type="button"
+                className="btn"
+                onClick={() =>
+                  void downloadAuthenticatedFile(
+                    getBatchLabelsPdfPath(activeBatchId),
+                    `smartlm_${activeBatchId.toLowerCase()}_labels.pdf`
+                  ).catch((err: Error) =>
+                    pushToast({ tone: 'error', title: 'Labels PDF failed', detail: err.message })
+                  )
+                }
+              >
+                <Tag size={14} /> Parcel Labels (PDF)
+              </button>
+            </>
           )}
-          <button
-            type="button"
-            className="btn primary"
-            onClick={() => createBatchMut.mutate()}
-            disabled={createBatchMut.isPending}
-          >
-            <Plus size={15} /> New batch
-          </button>
+          {canSupervise && (
+            <button
+              type="button"
+              className="btn primary"
+              onClick={() => createBatchMut.mutate()}
+              disabled={createBatchMut.isPending}
+            >
+              <Plus size={15} /> New batch
+            </button>
+          )}
         </div>
       </div>
 
@@ -504,7 +575,8 @@ export default function DispatchValidationPage() {
                       type="button"
                       className="btn"
                       onClick={() => validateMut.mutate()}
-                      disabled={validateMut.isPending}
+                      disabled={!canSupervise || validateMut.isPending}
+                      title={!canSupervise ? 'Supervisor role required' : undefined}
                     >
                       Run validation check
                     </button>
@@ -512,7 +584,8 @@ export default function DispatchValidationPage() {
                       type="button"
                       className="btn primary"
                       onClick={() => closeMut.mutate()}
-                      disabled={closeMut.isPending}
+                      disabled={!canSupervise || closeMut.isPending}
+                      title={!canSupervise ? 'Supervisor role required' : undefined}
                     >
                       Close &amp; dispatch batch
                     </button>
@@ -525,32 +598,69 @@ export default function DispatchValidationPage() {
           <section>
             <div className="sectionhead">
               <div>
-                <small className="eyebrow">MANIFESTED LOADS</small>
+                <small className="eyebrow">MANIFESTED LOADS · GROUPED BY RIDER &amp; BAG SEAL IN PDF</small>
                 <h2>Batch manifest ({batch.shipments.length})</h2>
               </div>
-              {batch.status === 'open' && eligibleUnassigned.length > 0 && (
-                <div className="inline-controls">
-                  <select
-                    className="select-sm"
-                    value={resolvedAssignId}
-                    onChange={(e) => setAssignId(e.target.value)}
-                  >
-                    {eligibleUnassigned.slice(0, 40).map((s) => (
-                      <option key={s.shipment_id} value={s.shipment_id}>
-                        {s.master_awb} ({s.pieces_scanned}/{s.pieces_expected} · {s.lifecycle_state})
-                      </option>
-                    ))}
-                  </select>
-                  <button
-                    type="button"
-                    className="btn xs primary"
-                    onClick={() => assignMut.mutate(resolvedAssignId)}
-                    disabled={assignMut.isPending || !resolvedAssignId}
-                  >
-                    <Plus size={12} /> Assign to {batch.batch_id}
-                  </button>
-                </div>
-              )}
+              <div className="inline-controls">
+                {canSupervise && (
+                  <>
+                    <input
+                      className="input-sm"
+                      value={defaultRiderInput ?? batch.default_rider_id ?? ''}
+                      onChange={(e) => setDefaultRiderInput(e.target.value)}
+                      placeholder="Default Rider (e.g. RIDER-BLR-01)"
+                    />
+                    <input
+                      className="input-sm"
+                      value={batchSealInput ?? batch.bag_seal_no ?? ''}
+                      onChange={(e) => setBatchSealInput(e.target.value)}
+                      placeholder="Batch Bag Seal (e.g. SEAL-BLR-001)"
+                    />
+                    <button
+                      type="button"
+                      className="btn xs"
+                      disabled={manifestMut.isPending}
+                      onClick={() =>
+                        manifestMut.mutate({
+                          default_rider_id: (defaultRiderInput ?? batch.default_rider_id ?? '').trim(),
+                          bag_seal_no: (batchSealInput ?? batch.bag_seal_no ?? '').trim(),
+                          shipment_updates: batch.shipments.map((s) => ({
+                            shipment_id: s.shipment_id,
+                            assigned_rider:
+                              (rowRiderEdits[s.shipment_id] ?? s.assigned_rider ?? '').trim(),
+                            bag_seal_no: (rowSealEdits[s.shipment_id] ?? s.bag_seal_no ?? '').trim(),
+                          })),
+                        })
+                      }
+                    >
+                      <Save size={12} /> Save Rider/Bag Manifest
+                    </button>
+                  </>
+                )}
+                {canSupervise && batch.status === 'open' && eligibleUnassigned.length > 0 && (
+                  <>
+                    <select
+                      className="select-sm"
+                      value={resolvedAssignId}
+                      onChange={(e) => setAssignId(e.target.value)}
+                    >
+                      {eligibleUnassigned.slice(0, 40).map((s) => (
+                        <option key={s.shipment_id} value={s.shipment_id}>
+                          {s.master_awb} ({s.pieces_scanned}/{s.pieces_expected} · {s.lifecycle_state})
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      className="btn xs primary"
+                      onClick={() => assignMut.mutate(resolvedAssignId)}
+                      disabled={assignMut.isPending || !resolvedAssignId}
+                    >
+                      <Plus size={12} /> Assign to {batch.batch_id}
+                    </button>
+                  </>
+                )}
+              </div>
             </div>
             <div className="tablebox">
               <table>
@@ -558,6 +668,7 @@ export default function DispatchValidationPage() {
                   <tr>
                     <th>MASTER AWB</th>
                     <th>CUSTOMER</th>
+                    <th>RIDER / BAG SEAL NO</th>
                     <th>SCANNED / EXPECTED</th>
                     <th>MISSING BARCODES</th>
                     <th>STATE</th>
@@ -567,7 +678,7 @@ export default function DispatchValidationPage() {
                 <tbody>
                   {batch.shipments.length === 0 ? (
                     <tr>
-                      <td colSpan={6} className="empty">
+                      <td colSpan={7} className="empty">
                         No shipments assigned to {batch.batch_id}. Assign hub shipments above.
                       </td>
                     </tr>
@@ -591,8 +702,42 @@ export default function DispatchValidationPage() {
                           <td>
                             {s.customer_name}
                             <small>
-                              {s.payment_mode.toUpperCase()} · {s.pincode}
+                              {s.payment_mode.toUpperCase()}
+                              {s.cod_amount > 0 ? ` ₹${s.cod_amount}` : ''} · {s.pincode}
                             </small>
+                          </td>
+                          <td>
+                            {canSupervise ? (
+                              <div className="stack">
+                                <input
+                                  className="input-sm"
+                                  value={rowRiderEdits[s.shipment_id] ?? s.assigned_rider ?? ''}
+                                  onChange={(e) =>
+                                    setRowRiderEdits((prev) => ({
+                                      ...prev,
+                                      [s.shipment_id]: e.target.value,
+                                    }))
+                                  }
+                                  placeholder={batch.default_rider_id ?? 'Rider ID'}
+                                />
+                                <input
+                                  className="input-sm"
+                                  value={rowSealEdits[s.shipment_id] ?? s.bag_seal_no ?? ''}
+                                  onChange={(e) =>
+                                    setRowSealEdits((prev) => ({
+                                      ...prev,
+                                      [s.shipment_id]: e.target.value,
+                                    }))
+                                  }
+                                  placeholder={batch.bag_seal_no ?? 'Bag seal no'}
+                                />
+                              </div>
+                            ) : (
+                              <>
+                                <span className="mono">{s.assigned_rider ?? batch.default_rider_id ?? 'UNASSIGNED'}</span>
+                                <small>{s.bag_seal_no ?? batch.bag_seal_no ?? 'UNBAGGED'}</small>
+                              </>
+                            )}
                           </td>
                           <td>
                             <span className={s.pieces_scanned < s.pieces_expected ? 'bad' : 'good'}>
@@ -613,7 +758,7 @@ export default function DispatchValidationPage() {
                             </span>
                           </td>
                           <td>
-                            {batch.status === 'open' ? (
+                            {canSupervise && batch.status === 'open' ? (
                               <div className="row-actions">
                                 <button
                                   type="button"
@@ -714,7 +859,7 @@ export default function DispatchValidationPage() {
                               <small>
                                 {sc.resolved_by}: {sc.resolved_reason}
                               </small>
-                            ) : batch.status === 'open' ? (
+                            ) : canSupervise && batch.status === 'open' ? (
                               <div className="inline-controls">
                                 <input
                                   className="input-sm"
@@ -819,10 +964,9 @@ export default function DispatchValidationPage() {
               </button>
             </div>
             <div className="stack mt-sm">
-              <label className="stack-label">
-                <span>Supervisor Actor</span>
-                <input value={actor} onChange={(e) => setActor(e.target.value)} required />
-              </label>
+              <div className="muted-note">
+                Signed-in Supervisor: <b>{user?.username ?? '—'}</b>
+              </div>
               <label className="stack-label">
                 <span>
                   {modalPrompt.mode === 'hold'

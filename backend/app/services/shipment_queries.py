@@ -87,6 +87,8 @@ def shipment_to_list_item(
         "hold_reason": s.hold_reason,
         "split_authorized": bool(s.split_authorized),
         "split_dispatched_boxes": s.split_dispatched_boxes,
+        "assigned_rider": s.assigned_rider,
+        "bag_seal_no": s.bag_seal_no or ((s.external_payload or {}).get("Bag seal no") if isinstance(s.external_payload, dict) else None),
         "external_source": s.external_source or "synthetic",
         "city": ops["city"],
         "region": ops["region"],

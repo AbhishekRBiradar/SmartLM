@@ -7,14 +7,18 @@ import {
   ChevronRight,
   Command,
   LayoutDashboard,
+  LogOut,
   Moon,
   Package,
   Search,
   ShieldCheck,
   Sun,
+  UserCheck,
 } from 'lucide-react'
 import { getSummary } from './api'
+import { AuthProvider, useAuth } from './components/AuthContext'
 import { CommandPalette } from './components/CommandPalette'
+import { LoginScreen } from './components/LoginScreen'
 import { ThemeProvider, useTheme } from './components/ThemeContext'
 import { ToastProvider } from './components/ToastContext'
 import Dashboard from './pages/Dashboard'
@@ -28,6 +32,7 @@ function Shell({ children }: { children: React.ReactNode }) {
   const location = useLocation()
   const [paletteOpen, setPaletteOpen] = useState(false)
   const { theme, toggleTheme } = useTheme()
+  const { user, logout } = useAuth()
   const summaryQ = useQuery({ queryKey: ['summary'], queryFn: getSummary })
   const summary = summaryQ.data
 
@@ -143,6 +148,22 @@ function Shell({ children }: { children: React.ReactNode }) {
               <i className="pulse-dot" />
               <span>{summary?.business_date ?? '2025-08-09'} · HUB-BLR-01</span>
             </div>
+            {user && (
+              <div className="user-session-pill" title={user.full_name}>
+                <UserCheck size={13} />
+                <span className="mono">{user.username}</span>
+                <span className="role-pill">{user.role.toUpperCase()}</span>
+                <button
+                  type="button"
+                  className="icon-btn"
+                  onClick={logout}
+                  title="Sign out"
+                  aria-label="Sign out"
+                >
+                  <LogOut size={13} />
+                </button>
+              </div>
+            )}
           </div>
         </header>
 
@@ -174,20 +195,42 @@ function Shell({ children }: { children: React.ReactNode }) {
   )
 }
 
+function AuthGate() {
+  const { user, loading } = useAuth()
+
+  if (loading) {
+    return (
+      <div className="auth-shell">
+        <div className="empty">Verifying operator session…</div>
+      </div>
+    )
+  }
+
+  if (!user) {
+    return <LoginScreen />
+  }
+
+  return (
+    <Shell>
+      <Routes>
+        <Route path="/" element={<Dashboard />} />
+        <Route path="/shipments" element={<ShipmentsPage />} />
+        <Route path="/shipments/:id" element={<ShipmentDetailPage />} />
+        <Route path="/dispatch" element={<DispatchValidationPage />} />
+        <Route path="/audit" element={<AuditLogPage />} />
+        <Route path="/analytics" element={<AnalyticsPage />} />
+      </Routes>
+    </Shell>
+  )
+}
+
 export default function App() {
   return (
     <ThemeProvider>
       <ToastProvider>
-        <Shell>
-          <Routes>
-            <Route path="/" element={<Dashboard />} />
-            <Route path="/shipments" element={<ShipmentsPage />} />
-            <Route path="/shipments/:id" element={<ShipmentDetailPage />} />
-            <Route path="/dispatch" element={<DispatchValidationPage />} />
-            <Route path="/audit" element={<AuditLogPage />} />
-            <Route path="/analytics" element={<AnalyticsPage />} />
-          </Routes>
-        </Shell>
+        <AuthProvider>
+          <AuthGate />
+        </AuthProvider>
       </ToastProvider>
     </ThemeProvider>
   )

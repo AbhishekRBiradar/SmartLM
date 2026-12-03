@@ -10,6 +10,7 @@ import {
   getShipments,
   getSummary,
 } from '../api'
+import { useAuth } from '../components/AuthContext'
 import { DelhiveryCsvModal } from '../components/DelhiveryCsvModal'
 import { ShipmentInspector, stateBadgeClass } from '../components/ShipmentInspector'
 import { useToast } from '../components/ToastContext'
@@ -29,6 +30,7 @@ const STATE_FILTERS = [
 export default function ShipmentsPage() {
   const qc = useQueryClient()
   const { pushToast } = useToast()
+  const { user, canSupervise } = useAuth()
   const [search, setSearch] = useState('')
   const [stateFilter, setStateFilter] = useState('')
   const [paymentMode, setPaymentMode] = useState('')
@@ -43,7 +45,6 @@ export default function ShipmentsPage() {
   const [payMode, setPayMode] = useState('prepaid')
   const [codAmount, setCodAmount] = useState(0)
   const [boxCount, setBoxCount] = useState(2)
-  const [actor, setActor] = useState('supervisor.ops')
   const [targetBatch, setTargetBatch] = useState('')
 
   const summary = useQuery({ queryKey: ['summary'], queryFn: getSummary })
@@ -85,7 +86,7 @@ export default function ShipmentsPage() {
 
   const assignMut = useMutation({
     mutationFn: ({ batchId, shipmentId }: { batchId: string; shipmentId: string }) =>
-      assignBatchShipments(batchId, { shipment_ids: [shipmentId], actor }),
+      assignBatchShipments(batchId, { shipment_ids: [shipmentId] }),
     onSuccess: (batch) => {
       qc.invalidateQueries({ queryKey: ['shipments'] })
       qc.invalidateQueries({ queryKey: ['batches'] })
@@ -129,18 +130,20 @@ export default function ShipmentsPage() {
           >
             <FileSpreadsheet size={15} /> Delhivery CSV Sync
           </button>
-          <button
-            type="button"
-            className="btn primary"
-            onClick={() => setShowCreate((v) => !v)}
-          >
-            {showCreate ? <X size={15} /> : <Plus size={15} />}
-            {showCreate ? 'Close drawer' : 'New Master AWB'}
-          </button>
+          {canSupervise && (
+            <button
+              type="button"
+              className="btn primary"
+              onClick={() => setShowCreate((v) => !v)}
+            >
+              {showCreate ? <X size={15} /> : <Plus size={15} />}
+              {showCreate ? 'Close drawer' : 'New Master AWB'}
+            </button>
+          )}
         </div>
       </div>
 
-      {showCreate && (
+      {showCreate && canSupervise && (
         <form
           className="panel form-panel slide-down"
           onSubmit={(e) => {
@@ -156,7 +159,6 @@ export default function ShipmentsPage() {
               shipment_size: boxCount > 2 ? 'large' : 'medium',
               weight_kg: boxCount * 1.5,
               expected_box_count: boxCount,
-              actor,
             })
           }}
         >
@@ -228,8 +230,8 @@ export default function ShipmentsPage() {
               />
             </label>
             <label>
-              <span>Actor</span>
-              <input value={actor} onChange={(e) => setActor(e.target.value)} />
+              <span>Signed-in Operator</span>
+              <input value={`${user?.username ?? '—'} (${user?.role.toUpperCase() ?? 'USER'})`} readOnly />
             </label>
           </div>
           <div className="piece-preview-row">
@@ -395,7 +397,8 @@ export default function ShipmentsPage() {
                       </td>
                       <td onClick={(e) => e.stopPropagation()}>
                         <div className="row-actions">
-                          {!s.dispatch_batch_id &&
+                          {canSupervise &&
+                            !s.dispatch_batch_id &&
                             activeBatchId &&
                             !['HELD', 'DISPATCHED', 'SPLIT_DISPATCHED', 'DELIVERED'].includes(
                               s.lifecycle_state
