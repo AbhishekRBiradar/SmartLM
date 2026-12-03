@@ -5,20 +5,31 @@ from app.config import settings
 from app.database import get_db
 from app.models import Recommendation, Shipment
 from app.schemas import (
+    AgingQueueOut,
     AnalyticsOverviewOut,
     ApplyRecommendationRequest,
+    CVInspectionOut,
+    CVInspectRequest,
     CustomerContactOut,
     GenerateRecommendationsRequest,
     RecommendationOut,
+    ShapExplanationOut,
     SimulateBatchContactsRequest,
     SimulateContactRequest,
 )
+from app.services.advanced_intel import (
+    get_congestion_and_forecast,
+    inspect_box_cv,
+    list_cv_inspections,
+)
+from app.services.aging import get_aging_priority_queue
 from app.services.customer_sim import (
     list_contacts,
     simulate_batch_contacts,
     simulate_customer_contact,
 )
 from app.services.ml_predictor import (
+    explain_prediction_shap,
     get_delivery_model,
     get_feature_importance,
     predict_delivery_probability,
@@ -234,3 +245,61 @@ def get_analytics_overview(db: Session = Depends(get_db)):
 @router.post("/analytics/train", response_model=AnalyticsOverviewOut)
 def retrain_delivery_model(db: Session = Depends(get_db)):
     return _build_overview(db, force_retrain=True)
+
+
+@router.get("/aging/queue", response_model=AgingQueueOut)
+def get_aging_queue(
+    aging_tier: str | None = None,
+    sla_pressure: str | None = None,
+    limit: int = Query(default=200, ge=1, le=500),
+    db: Session = Depends(get_db),
+):
+    return get_aging_priority_queue(
+        db,
+        aging_tier=aging_tier,
+        sla_pressure=sla_pressure,
+        limit=limit,
+    )
+
+
+@router.get("/analytics/shap/{shipment_id}", response_model=ShapExplanationOut)
+def get_shipment_shap_explanation(shipment_id: str, db: Session = Depends(get_db)):
+    s = (
+        db.query(Shipment)
+        .options(joinedload(Shipment.customer))
+        .filter(Shipment.shipment_id == shipment_id)
+        .first()
+    )
+    if not s or not s.customer:
+        raise HTTPException(status_code=404, detail="Shipment not found")
+    model = get_delivery_model(db)
+    return explain_prediction_shap(model, s, s.customer, get_today())
+
+
+@router.get("/advanced/overview")
+def get_advanced_intelligence(db: Session = Depends(get_db)):
+    return get_congestion_and_forecast(db)
+
+
+@router.get("/advanced/cv/inspections", response_model=list[CVInspectionOut])
+def get_cv_inspections(
+    shipment_id: str | None = None,
+    limit: int = Query(default=50, ge=1, le=200),
+    db: Session = Depends(get_db),
+):
+    return list_cv_inspections(db, shipment_id=shipment_id, limit=limit)
+
+
+@router.post("/advanced/cv/inspect", response_model=CVInspectionOut, status_code=201)
+def run_cv_inspection(payload: CVInspectRequest, db: Session = Depends(get_db)):
+    return inspect_box_cv(
+        db,
+        shipment_id=payload.shipment_id,
+        piece_id=payload.piece_id,
+        filename=payload.filename,
+        image_base64=payload.image_base64,
+        damage_flags=payload.damage_flags,
+        simulated_condition=payload.simulated_condition,
+        auto_hold_if_damaged=payload.auto_hold_if_damaged,
+        actor=payload.actor,
+    )

@@ -87,6 +87,7 @@ def shipment_to_list_item(
         "hold_reason": s.hold_reason,
         "split_authorized": bool(s.split_authorized),
         "split_dispatched_boxes": s.split_dispatched_boxes,
+        "external_source": s.external_source or "synthetic",
         "city": ops["city"],
         "region": ops["region"],
         "dispatch_center": ops["dispatch_center"],

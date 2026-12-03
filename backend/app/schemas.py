@@ -56,6 +56,7 @@ class ShipmentListItem(BaseModel):
     hold_reason: str | None = None
     split_authorized: bool = False
     split_dispatched_boxes: int | None = None
+    external_source: str = "synthetic"
     city: str = "Bengaluru"
     region: str = "S"
     dispatch_center: str = "BLR_Central_L (Karnataka)"
@@ -356,3 +357,53 @@ class SimulateBatchContactsRequest(BaseModel):
 class AnalyticsOverviewOut(BaseModel):
     model: dict
     active_summary: dict
+
+
+class AgingQueueOut(BaseModel):
+    summary: dict
+    items: list[dict]
+
+
+class ShapExplanationOut(BaseModel):
+    shipment_id: str
+    master_awb: str
+    target_date: str
+    model_mode: str
+    base_probability_pct: float
+    model_probability_pct: float
+    final_probability_pct: float
+    confirmation_boost_pct: float
+    base_log_odds: float
+    total_log_odds: float
+    contributions: list[dict]
+
+
+class CVInspectRequest(BaseModel):
+    shipment_id: str
+    piece_id: str | None = None
+    filename: str = "dock_capture.png"
+    image_base64: str | None = None
+    damage_flags: list[str] = Field(default_factory=list)
+    simulated_condition: str | None = None
+    auto_hold_if_damaged: bool = True
+    actor: str = Field(default="cv_inspector", min_length=1, max_length=120)
+
+
+class CVInspectionOut(BaseModel):
+    inspection_id: str
+    shipment_id: str
+    master_awb: str
+    piece_id: str | None
+    filename: str
+    image_format: str
+    width_px: int | None
+    height_px: int | None
+    cv_integrity_score: int
+    condition_grade: str
+    detected_flags: list[str]
+    barcode_detected: str | None
+    notes: str | None
+    inspector: str
+    inspected_at: datetime
+    auto_held: bool = False
+    resulting_state: str

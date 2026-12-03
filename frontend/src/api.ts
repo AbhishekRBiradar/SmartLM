@@ -1,13 +1,17 @@
 import type {
+  AdvancedOverview,
+  AgingQueueResponse,
   AnalyticsOverview,
   AuditLog,
   BatchDetail,
   BatchSummary,
   BoxScan,
+  CVInspection,
   CustomerContact,
   CustomerOption,
   DelhiveryImportResult,
   Recommendation,
+  ShapExplanation,
   Shipment,
   ShipmentDetail,
   ShipmentPiece,
@@ -306,3 +310,35 @@ export const getAnalyticsOverview = () => request<AnalyticsOverview>('/analytics
 
 export const retrainDeliveryModel = () =>
   request<AnalyticsOverview>('/analytics/train', { method: 'POST' })
+
+export const getAgingQueue = (params?: { aging_tier?: string; sla_pressure?: string }) => {
+  const qs = new URLSearchParams()
+  if (params?.aging_tier) qs.set('aging_tier', params.aging_tier)
+  if (params?.sla_pressure) qs.set('sla_pressure', params.sla_pressure)
+  const qStr = qs.toString()
+  return request<AgingQueueResponse>(`/aging/queue${qStr ? `?${qStr}` : ''}`)
+}
+
+export const getShipmentShap = (shipmentId: string) =>
+  request<ShapExplanation>(`/analytics/shap/${encodeURIComponent(shipmentId)}`)
+
+export const getAdvancedOverview = () => request<AdvancedOverview>('/advanced/overview')
+
+export const getCVInspections = (shipmentId?: string) =>
+  request<CVInspection[]>(
+    `/advanced/cv/inspections${shipmentId ? `?shipment_id=${encodeURIComponent(shipmentId)}` : ''}`
+  )
+
+export const runCVInspection = (payload: {
+  shipment_id: string
+  filename: string
+  image_base64?: string
+  damage_flags?: string[]
+  simulated_condition?: string
+  auto_hold_if_damaged?: boolean
+  actor: string
+}) =>
+  request<CVInspection>('/advanced/cv/inspect', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })

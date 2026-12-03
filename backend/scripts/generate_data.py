@@ -65,15 +65,19 @@ def generate():
             for b in range(1,boxes+1):
                 db.add(ShipmentPiece(piece_id=uid("PIECE"),shipment_id=s.shipment_id,
                     child_awb=f"{s.master_awb}-B{b}",piece_number=b,scan_status="scanned"))
-            n=rng.choices([1,2,3],[.70,.23,.07])[0]
-            for a in range(n):
+            delivered = False
+            for a in range(3):
                 day=promised+timedelta(days=a); p=success_prob(c.persona,day.weekday(),pay,c.pincode,rng)
                 if rng.random()<.08: p-=.15
                 outcome="success" if rng.random()<p else rng.choices(["customer_unavailable","refused","address_issue"],[.65,.25,.10], k=1)[0]
                 db.add(DeliveryAttempt(attempt_id=uid("ATT"),shipment_id=s.shipment_id,
                     attempt_date=day,day_of_week=day.weekday(),outcome=outcome,
                     rider_id=f"RIDER-{rng.randint(1,35):03d}",failure_reason=None if outcome=="success" else outcome))
-                if outcome=="success": break
+                if outcome=="success":
+                    delivered = True
+                    break
+            if not delivered:
+                s.lifecycle_state = "RTO"
         # Current synthetic inventory.
         for i in range(settings.synthetic_active_shipments):
             c=rng.choice(customers)

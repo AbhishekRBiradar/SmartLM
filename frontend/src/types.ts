@@ -39,6 +39,7 @@ export type Shipment = {
   hold_reason: string | null
   split_authorized: boolean
   split_dispatched_boxes: number | null
+  external_source?: string
   city: string
   region: string
   dispatch_center: string
@@ -282,4 +283,127 @@ export type AnalyticsOverview = {
     estimated_cost_saved: number
     cost_per_failed_attempt: number
   }
+}
+
+export type AgingItem = {
+  shipment_id: string
+  master_awb: string
+  customer_name: string
+  customer_type: string
+  pincode: string
+  lifecycle_state: string
+  payment_mode: string
+  order_value: number
+  hub_arrival_date: string
+  promised_date: string
+  sla_deadline: string
+  hold_until: string | null
+  pieces_scanned: number
+  pieces_expected: number
+  hub_age_days: number
+  sla_days_remaining: number
+  sla_pressure: 'breached' | 'critical' | 'elevated' | 'normal' | string
+  aging_tier: 'critical' | 'warning' | 'watch' | 'fresh' | string
+  aging_category: string
+  hold_headroom_days: number
+  escalation_required: boolean
+  priority_score: number
+  aging_rule_summary: string
+}
+
+export type AgingQueueResponse = {
+  summary: {
+    business_date: string
+    total_active: number
+    escalation_count: number
+    max_hold_days: number
+    sla_grace_days: number
+    tier_counts: Record<string, number>
+    pressure_counts: Record<string, number>
+  }
+  items: AgingItem[]
+}
+
+export type ShapContribution = {
+  feature: string
+  label: string
+  feature_value: number
+  shap_log_odds: number
+  prob_delta_pct: number
+  direction: 'positive' | 'negative'
+}
+
+export type ShapExplanation = {
+  shipment_id: string
+  master_awb: string
+  target_date: string
+  model_mode: string
+  base_probability_pct: number
+  model_probability_pct: number
+  final_probability_pct: number
+  confirmation_boost_pct: number
+  base_log_odds: number
+  total_log_odds: number
+  contributions: ShapContribution[]
+}
+
+export type AdvancedOverview = {
+  hub_id: string
+  hub_name: string
+  business_date: string
+  occupied_units_estimated: number
+  max_capacity_units: number
+  threshold_units: number
+  congestion_threshold_pct: number
+  occupancy_pct_estimated: number
+  is_congested: boolean
+  post_dispatch_units_estimated: number
+  post_dispatch_occupancy_pct: number
+  estimation_note: string
+  clear_candidates: {
+    shipment_id: string
+    master_awb: string
+    shipment_size: string
+    units: number
+    lifecycle_state: string
+    priority_score: number
+    rationale: string
+  }[]
+  defer_candidates: {
+    shipment_id: string
+    master_awb: string
+    shipment_size: string
+    units: number
+    days_early: number
+    rationale: string
+  }[]
+  forecast_7d: {
+    date: string
+    day: string
+    predicted_inbound: number
+    scheduled_hold_releases: number
+    projected_units: number
+    projected_occupancy_pct: number
+    over_threshold: boolean
+  }[]
+}
+
+export type CVInspection = {
+  inspection_id: string
+  shipment_id: string
+  master_awb: string
+  piece_id: string | null
+  filename: string
+  image_format: string
+  width_px: number | null
+  height_px: number | null
+  cv_integrity_score: number
+  condition_grade: 'PASS' | 'MINOR_SCUFF' | 'DAMAGED_HOLD' | string
+  detected_flags: string[]
+  barcode_detected: string | null
+  notes: string | null
+  inspector: string
+  inspected_at: string
+  auto_held: boolean
+  resulting_state: string
 }

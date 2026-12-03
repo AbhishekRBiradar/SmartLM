@@ -23,6 +23,7 @@ import {
 import { getShipments, getSummary } from '../api'
 import { AnimatedNumber } from '../components/AnimatedNumber'
 import { ShipmentInspector, stateBadgeClass } from '../components/ShipmentInspector'
+import { useTheme } from '../components/ThemeContext'
 import type { Shipment } from '../types'
 
 export { stateBadgeClass }
@@ -98,6 +99,8 @@ function ChartTooltip({
 type QueueTab = 'ALL' | 'PARTIAL' | 'BLOCKED' | 'HELD' | 'EARLY' | 'READY'
 
 export default function Dashboard() {
+  const { theme } = useTheme()
+  const tickColor = theme === 'light' ? '#5d645a' : '#93978c'
   const [search, setSearch] = useState('')
   const [tab, setTab] = useState<QueueTab>('ALL')
   const [selectedId, setSelectedId] = useState<string | null>('DEMO-4471')
@@ -238,12 +241,12 @@ export default function Dashboard() {
               <BarChart data={chartData} margin={{ top: 8, right: 8, left: -24, bottom: 0 }}>
                 <XAxis
                   dataKey="label"
-                  tick={{ fill: '#7d8075', fontSize: 10, fontFamily: 'DM Mono' }}
+                  tick={{ fill: tickColor, fontSize: 11, fontFamily: 'DM Mono' }}
                   axisLine={false}
                   tickLine={false}
                 />
                 <YAxis
-                  tick={{ fill: '#7d8075', fontSize: 10, fontFamily: 'DM Mono' }}
+                  tick={{ fill: tickColor, fontSize: 11, fontFamily: 'DM Mono' }}
                   axisLine={false}
                   tickLine={false}
                   allowDecimals={false}
@@ -261,7 +264,7 @@ export default function Dashboard() {
 
         <div className="panel stack">
           <div>
-            <small>HUB CAPACITY UTILIZATION</small>
+            <small>ESTIMATED HUB CAPACITY UTILIZATION</small>
             <div className="cap-row">
               <strong>
                 <AnimatedNumber value={summary.data?.hub_occupancy_pct} decimals={1} suffix="%" />
@@ -271,6 +274,9 @@ export default function Dashboard() {
             <div className="bar">
               <i style={{ width: `${Math.min(100, summary.data?.hub_occupancy_pct ?? 0)}%` }} />
             </div>
+            <p className="muted-note">
+              Estimated from shipment size units (S=1, M=2, L=4, B=7) · Not physical sensor data
+            </p>
           </div>
           <div className="mix-grid">
             <div className="mix-cell">

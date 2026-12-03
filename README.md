@@ -1,14 +1,13 @@
-# SmartLM AI — Phases 1–3 (Operational Integrity, Intelligence & Delhivery CSV)
+# SmartLM AI — Phases 1–7 (Operational Integrity, Intelligence & Delhivery CSV)
 
 Synthetic-data last-mile logistics decision-support prototype. Not a shipment tracker and
 not integrated with any real logistics provider.
 
-## Included
-- **Phase 1 (Foundation)**: FastAPI, SQLAlchemy 2.0, Pydantic v2, centralized settings and
-  `SMARTLM_TODAY` clock abstraction, SQLite default (PostgreSQL-compatible models),
-  reproducible persona-based synthetic generator, shipment & dashboard APIs, and React 18 /
-  TypeScript strict / Vite / Tailwind / Recharts UI.
-- **Phase 2 (Operational Integrity)**:
+## Included Across All 7 Phases
+- **Phase 1 — Foundation**: FastAPI, SQLAlchemy 2.0, Pydantic v2, `SMARTLM_TODAY` clock abstraction,
+  SQLite default (PostgreSQL-compatible models), consistent synthetic generator, and React 18 /
+  TypeScript strict / Vite / Tailwind / Recharts UI with **Light & Dark Mode** switch.
+- **Phase 2 — Operational Integrity**:
   1. Master AWB and child-piece management (`/shipments`, `/shipments/{id}/pieces`, `/expected-boxes`)
   2. Dispatch batch management (`/batches`, `/batches/{id}/assign`)
   3. Missing, duplicate, excess, and foreign barcode detection (`/batches/{id}/scan`, `/scans/{scan_id}/resolve`)
@@ -16,12 +15,17 @@ not integrated with any real logistics provider.
   5. Hard Hold and Authorized Split Dispatch (`/hard-hold`, `/release-hold`, `/split-dispatch`)
   6. Backend-enforced shipment state transitions (`/transition` and centralized `state_machine.py`)
   7. Supervisor audit foundation (`/audit-logs` and `supervisor_audit_logs`)
-- **Phase 3+ (Decision Engine, ML, Customer Simulation & Delhivery CSV)**:
-  - Pure-Python Logistic Regression delivery probability model trained on historical attempts (`/analytics/overview`, `/analytics/train`)
-  - Hybrid ML + rule Decision Engine recommendations with accept/override audit tracking (`/recommendations`, `/recommendations/generate`, `/recommendations/{id}/apply`)
-  - Persona-aware WhatsApp / IVR / SMS customer confirmation & reschedule simulator (`/contacts`, `/contacts/simulate`, `/contacts/simulate-batch`)
-  - Delhivery 117-column CSV/TSV import & export with MPS `Master waybill number` + `Waybill` upsert (`/integrations/delhivery/import`, `/integrations/delhivery/export`)
-  - Interactive Freight Command 3-column UI (`Ctrl+K` palette, Recharts telemetry, floating toasts, right-hand load inspector)
+- **Phase 3 — Customer Availability Intelligence**: Persona-aware WhatsApp / IVR / SMS outreach
+  simulator and receiving-day preference enforcement (`/contacts`, `/contacts/simulate`, `/contacts/simulate-batch`)
+- **Phase 4 — Shipment Aging Intelligence**: Deterministic SLA pressure tiers, hold headroom,
+  and priority ranking (`/aging/queue`)
+- **Phase 5 — Intelligent Decision Engine**: Hybrid readiness score, urgency, dispatch actions,
+  explainable reason codes, and audited accept/override workflow (`/recommendations/*`)
+- **Phase 6 — Machine Learning & SHAP**: Pure-Python Logistic Regression delivery predictor,
+  AUC/Brier/calibration evaluation, and exact per-shipment Linear SHAP explanations (`/analytics/overview`, `/analytics/train`, `/analytics/shap/{id}`)
+- **Phase 7 — Advanced Intelligence**: Modeled hub congestion optimizer, 7-day inbound/capacity
+  forecasting, and prototype CV box/label inspection (`/advanced/overview`, `/advanced/cv/inspect`)
+- **Delhivery 117-Column CSV/TSV Sync**: MPS grouping & upsert (`/integrations/delhivery/import`, `/integrations/delhivery/export`)
 
 ## Run backend (Command Prompt / `cmd.exe`, Python 3.10+)
 ```bat

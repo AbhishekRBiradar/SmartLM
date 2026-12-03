@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Boxes, Check, Lock, MessageSquare, Plus, ShieldAlert, Sparkles, Split, Trash2, Unlock } from 'lucide-react'
+import { Boxes, Brain, Check, Lock, MessageSquare, Plus, ShieldAlert, Sparkles, Split, Trash2, Unlock } from 'lucide-react'
 import {
   addShipmentPiece,
   applyRecommendation,
@@ -9,6 +9,7 @@ import {
   getContacts,
   getRecommendations,
   getShipment,
+  getShipmentShap,
   hardHoldShipment,
   releaseHoldShipment,
   removeShipmentPiece,
@@ -49,6 +50,11 @@ export default function ShipmentDetailPage() {
   const contactQ = useQuery({
     queryKey: ['contacts', 'detail', id],
     queryFn: () => getContacts({ shipment_id: id, limit: 20 }),
+    enabled: Boolean(id),
+  })
+  const shapQ = useQuery({
+    queryKey: ['shap', 'detail', id],
+    queryFn: () => getShipmentShap(id),
     enabled: Boolean(id),
   })
 
@@ -523,6 +529,22 @@ export default function ShipmentDetailPage() {
                       </span>
                     ))}
                   </div>
+                  {shapQ.data && (
+                    <div className="feature-list">
+                      <small className="eyebrow">
+                        <Brain size={12} /> TOP SHAP DRIVERS (BASE {shapQ.data.base_probability_pct}% →{' '}
+                        {shapQ.data.final_probability_pct}%)
+                      </small>
+                      {shapQ.data.contributions.slice(0, 4).map((c) => (
+                        <div key={c.feature} className="feature-head">
+                          <span>{c.label}</span>
+                          <b className={c.direction === 'positive' ? 'good' : 'bad'}>
+                            {c.prob_delta_pct >= 0 ? `+${c.prob_delta_pct}%` : `${c.prob_delta_pct}%`}
+                          </b>
+                        </div>
+                      ))}
+                    </div>
+                  )}
                   {!isTerminal && (
                     <div className="row-actions">
                       <button

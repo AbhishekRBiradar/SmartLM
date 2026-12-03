@@ -5,6 +5,7 @@ from sqlalchemy.orm import Session, joinedload
 from app.clock import get_now, get_today
 from app.config import settings
 from app.models import CustomerContact, HubOperation, Recommendation, Shipment
+from app.services.aging import evaluate_shipment_aging
 from app.services.audit import record_audit
 from app.services.dispatch import apply_hard_hold, release_hard_hold
 from app.services.ml_predictor import get_delivery_model, predict_delivery_probability
@@ -92,11 +93,12 @@ def score_active_shipments(db: Session, *, actor: str = "decision_engine") -> li
         c = s.customer
         rec_days = c.receiving_days if isinstance(c.receiving_days, list) else [0, 1, 2, 3, 4, 5, 6]
         scanned = scanned_map.get(s.shipment_id, 0)
-        hub_age = max(0, (today - s.hub_arrival_date).days)
+        aging = evaluate_shipment_aging(s, today)
+        hub_age = aging["hub_age_days"]
         days_early = max(0, (s.promised_date - today).days)
         prob = predict_delivery_probability(model, s, c, today)
         contact = latest_contact.get(s.shipment_id)
-        aging_cat = _compute_aging_category(hub_age, s.sla_deadline, today)
+        aging_cat = aging["aging_category"]
         urgency = _compute_urgency(hub_age, s.sla_deadline, today, days_early, s.lifecycle_state, s.payment_mode == "cod")
 
         reasons: list[str] = []

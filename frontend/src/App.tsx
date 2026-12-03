@@ -7,12 +7,15 @@ import {
   ChevronRight,
   Command,
   LayoutDashboard,
+  Moon,
   Package,
   Search,
   ShieldCheck,
+  Sun,
 } from 'lucide-react'
 import { getSummary } from './api'
 import { CommandPalette } from './components/CommandPalette'
+import { ThemeProvider, useTheme } from './components/ThemeContext'
 import { ToastProvider } from './components/ToastContext'
 import Dashboard from './pages/Dashboard'
 import ShipmentsPage from './pages/ShipmentsPage'
@@ -24,6 +27,7 @@ import AnalyticsPage from './pages/AnalyticsPage'
 function Shell({ children }: { children: React.ReactNode }) {
   const location = useLocation()
   const [paletteOpen, setPaletteOpen] = useState(false)
+  const { theme, toggleTheme } = useTheme()
   const summaryQ = useQuery({ queryKey: ['summary'], queryFn: getSummary })
   const summary = summaryQ.data
 
@@ -107,7 +111,7 @@ function Shell({ children }: { children: React.ReactNode }) {
 
         <div className="sidefoot">
           <span className="pulse-dot" /> Synthetic demo live
-          <small>PHASE 3 · DECISION &amp; ML ACTIVE</small>
+          <small>PHASES 1–7 · LIGHT &amp; DARK READY</small>
         </div>
       </aside>
 
@@ -125,6 +129,15 @@ function Shell({ children }: { children: React.ReactNode }) {
               <Search size={13} />
               <span>Jump to AWB or batch…</span>
               <kbd>Ctrl K</kbd>
+            </button>
+            <button
+              type="button"
+              className="theme-toggle"
+              onClick={toggleTheme}
+              aria-label="Toggle light and dark theme"
+            >
+              {theme === 'light' ? <Moon size={14} /> : <Sun size={14} />}
+              <span>{theme === 'light' ? 'Dark' : 'Light'}</span>
             </button>
             <div className="top-live">
               <i className="pulse-dot" />
@@ -163,17 +176,19 @@ function Shell({ children }: { children: React.ReactNode }) {
 
 export default function App() {
   return (
-    <ToastProvider>
-      <Shell>
-        <Routes>
-          <Route path="/" element={<Dashboard />} />
-          <Route path="/shipments" element={<ShipmentsPage />} />
-          <Route path="/shipments/:id" element={<ShipmentDetailPage />} />
-          <Route path="/dispatch" element={<DispatchValidationPage />} />
-          <Route path="/audit" element={<AuditLogPage />} />
-          <Route path="/analytics" element={<AnalyticsPage />} />
-        </Routes>
-      </Shell>
-    </ToastProvider>
+    <ThemeProvider>
+      <ToastProvider>
+        <Shell>
+          <Routes>
+            <Route path="/" element={<Dashboard />} />
+            <Route path="/shipments" element={<ShipmentsPage />} />
+            <Route path="/shipments/:id" element={<ShipmentDetailPage />} />
+            <Route path="/dispatch" element={<DispatchValidationPage />} />
+            <Route path="/audit" element={<AuditLogPage />} />
+            <Route path="/analytics" element={<AnalyticsPage />} />
+          </Routes>
+        </Shell>
+      </ToastProvider>
+    </ThemeProvider>
   )
 }

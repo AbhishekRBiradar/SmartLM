@@ -149,5 +149,23 @@ class HubOperation(Base):
     max_capacity_units: Mapped[int] = mapped_column(Integer, nullable=False)
     congestion_threshold: Mapped[float] = mapped_column(Float, default=0.85)
 
+
+class CVInspection(Base):
+    __tablename__ = "cv_inspections"
+    inspection_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    shipment_id: Mapped[str] = mapped_column(ForeignKey("shipments.shipment_id"), nullable=False, index=True)
+    piece_id: Mapped[str | None] = mapped_column(ForeignKey("shipment_pieces.piece_id"), nullable=True)
+    filename: Mapped[str] = mapped_column(String(200), nullable=False)
+    image_format: Mapped[str] = mapped_column(String(20), default="unknown")
+    width_px: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    height_px: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    cv_integrity_score: Mapped[int] = mapped_column(Integer, nullable=False)
+    condition_grade: Mapped[str] = mapped_column(String(24), nullable=False)
+    detected_flags: Mapped[list] = mapped_column(JSON, default=list)
+    barcode_detected: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    inspector: Mapped[str] = mapped_column(String(120), nullable=False)
+    inspected_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+
 Index("ix_shipments_state_promised", Shipment.lifecycle_state, Shipment.promised_date)
 Index("ix_shipments_arrival_state", Shipment.hub_arrival_date, Shipment.lifecycle_state)

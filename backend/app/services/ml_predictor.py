@@ -361,3 +361,70 @@ def get_feature_importance(model: TrainedDeliveryModel) -> list[dict]:
         for (name, label), w in zip(FEATURE_SPECS, model.weights)
     ]
     return sorted(items, key=lambda x: abs(x["weight"]), reverse=True)
+
+
+def explain_prediction_shap(
+    model: TrainedDeliveryModel,
+    shipment: Shipment,
+    customer: Customer,
+    target_date: date,
+) -> dict:
+    """Compute exact additive Linear SHAP contributions in log-odds space and probability deltas."""
+    cust_rate = model.customer_rates.get(customer.customer_id, model.global_rate)
+    pin_rate = model.pincode_rates.get(customer.pincode, model.global_rate)
+    raw = _extract_features(shipment, customer, target_date.weekday(), cust_rate, pin_rate)
+
+    base_log_odds = model.bias
+    base_prob = _sigmoid(base_log_odds)
+
+    contributions: list[dict] = []
+    z = base_log_odds
+    for idx, (name, label) in enumerate(FEATURE_SPECS):
+        x_norm = (raw[idx] - model.means[idx]) / model.stds[idx]
+        phi = model.weights[idx] * x_norm
+        z += phi
+        contributions.append(
+            {
+                "feature": name,
+                "label": label,
+                "feature_value": round(raw[idx], 3),
+                "shap_log_odds": round(phi, 4),
+                "direction": "positive" if phi >= 0 else "negative",
+            }
+        )
+
+    raw_prob = _sigmoid(z)
+    total_phi = sum(c["shap_log_odds"] for c in contributions)
+    delta_prob_pct = (raw_prob - base_prob) * 100.0
+
+    for c in contributions:
+        if abs(total_phi) > 1e-6:
+            c["prob_delta_pct"] = round(delta_prob_pct * (c["shap_log_odds"] / total_phi), 2)
+        else:
+            c["prob_delta_pct"] = 0.0
+
+    final_prob = round(max(0.03, min(0.98, raw_prob)), 4)
+    confirmation_boost = 0.0
+    if (
+        shipment.lifecycle_state == "CUSTOMER_CONFIRMED"
+        and shipment.confirmed_delivery_date == target_date
+        and final_prob < 0.93
+    ):
+        confirmation_boost = round((0.93 - final_prob) * 100.0, 2)
+        final_prob = 0.93
+
+    contributions.sort(key=lambda c: abs(c["shap_log_odds"]), reverse=True)
+
+    return {
+        "shipment_id": shipment.shipment_id,
+        "master_awb": shipment.master_awb,
+        "target_date": target_date.isoformat(),
+        "model_mode": model.mode,
+        "base_probability_pct": round(base_prob * 100.0, 1),
+        "model_probability_pct": round(raw_prob * 100.0, 1),
+        "final_probability_pct": round(final_prob * 100.0, 1),
+        "confirmation_boost_pct": confirmation_boost,
+        "base_log_odds": round(base_log_odds, 4),
+        "total_log_odds": round(z, 4),
+        "contributions": contributions,
+    }
