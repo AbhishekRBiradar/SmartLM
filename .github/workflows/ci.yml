@@ -33,7 +33,7 @@ jobs:
 
       - name: Run pytest suite
         working-directory: backend
-        run: pytest -q
+        run: python -m pytest -q
 
   frontend-build:
     name: Frontend TypeScript & Vite build
