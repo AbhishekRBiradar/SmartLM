@@ -1,0 +1,259 @@
+from datetime import date, datetime
+from pydantic import BaseModel, ConfigDict, Field
+
+
+class CustomerOption(BaseModel):
+    customer_id: str
+    name: str
+    customer_type: str
+    pincode: str
+    model_config = ConfigDict(from_attributes=True)
+
+
+class CustomerSummary(BaseModel):
+    customer_id: str
+    name: str
+    customer_type: str
+    pincode: str
+    receiving_days: list[int]
+    accepts_early_delivery: str
+    preferred_time_window: str
+    model_config = ConfigDict(from_attributes=True)
+
+
+class PieceOut(BaseModel):
+    piece_id: str
+    shipment_id: str
+    child_awb: str
+    piece_number: int
+    scan_status: str
+    model_config = ConfigDict(from_attributes=True)
+
+
+class ShipmentListItem(BaseModel):
+    shipment_id: str
+    master_awb: str
+    order_id: str
+    promised_date: date
+    sla_deadline: date
+    hub_arrival_date: date
+    shipment_type: str
+    payment_mode: str
+    cod_amount: int
+    order_value: int
+    shipment_size: str
+    expected_box_count: int
+    lifecycle_state: str
+    customer_name: str
+    customer_type: str
+    pincode: str
+    hub_age_days: int
+    days_early: int
+    pieces_scanned: int
+    pieces_expected: int
+    dispatch_batch_id: str | None = None
+    hold_until: date | None = None
+    hold_reason: str | None = None
+    split_authorized: bool = False
+    split_dispatched_boxes: int | None = None
+
+
+class ShipmentDetail(ShipmentListItem):
+    weight_kg: float
+    confirmed_delivery_date: date | None
+    hold_until: date | None
+    split_reason: str | None = None
+    split_authorized_by: str | None = None
+    allowed_transitions: list[str] = Field(default_factory=list)
+    customer: CustomerSummary
+    pieces: list[dict]
+    attempts: list[dict]
+
+
+class DashboardSummary(BaseModel):
+    total_at_hub: int
+    early_arrivals: int
+    aging_alerts: int
+    sla_critical: int
+    dispatch_blocked: int
+    held_shipments: int = 0
+    ready_for_dispatch: int = 0
+    open_batches: int = 0
+    cod_shipments: int
+    prepaid_shipments: int
+    hub_occupancy_pct: float
+    synthetic_data: bool = True
+    business_date: date
+
+
+class CreateShipmentRequest(BaseModel):
+    master_awb: str = Field(min_length=3, max_length=40)
+    order_id: str = Field(min_length=2, max_length=40)
+    customer_id: str
+    promised_date: date
+    hub_arrival_date: date | None = None
+    sla_deadline: date | None = None
+    shipment_type: str = "standard"
+    payment_mode: str = "prepaid"
+    cod_amount: int = Field(default=0, ge=0)
+    order_value: int = Field(default=500, ge=0)
+    shipment_size: str = "small"
+    weight_kg: float = Field(default=1.0, gt=0)
+    expected_box_count: int = Field(default=1, ge=1, le=50)
+    actor: str = "supervisor"
+
+
+class AddPieceRequest(BaseModel):
+    child_awb: str | None = None
+    actor: str = "supervisor"
+
+
+class SyncBoxCountRequest(BaseModel):
+    expected_box_count: int = Field(ge=1, le=50)
+    actor: str = "supervisor"
+
+
+class StateTransitionRequest(BaseModel):
+    target_state: str
+    actor: str = Field(min_length=1, max_length=120)
+    reason: str | None = None
+
+
+class HardHoldRequest(BaseModel):
+    actor: str = Field(min_length=1, max_length=120)
+    reason: str = Field(min_length=3, max_length=500)
+    hold_days: int = Field(default=1, ge=1)
+    hold_until: date | None = None
+
+
+class ReleaseHoldRequest(BaseModel):
+    actor: str = Field(min_length=1, max_length=120)
+    reason: str = Field(min_length=2, max_length=500)
+    target_state: str = "AT_HUB"
+
+
+class SplitDispatchRequest(BaseModel):
+    actor: str = Field(min_length=1, max_length=120)
+    override_reason: str = Field(min_length=3, max_length=500)
+
+
+class CreateBatchRequest(BaseModel):
+    batch_id: str | None = None
+    hub_id: str | None = None
+    dispatch_date: date | None = None
+    cut_off_time: str = "09:00"
+    actor: str = "supervisor"
+
+
+class AssignShipmentsRequest(BaseModel):
+    shipment_ids: list[str]
+    actor: str = "supervisor"
+
+
+class ScanBarcodeRequest(BaseModel):
+    barcode: str = Field(min_length=1, max_length=80)
+    actor: str = "scanner"
+
+
+class ResolveAnomalyRequest(BaseModel):
+    actor: str = Field(min_length=1, max_length=120)
+    reason: str = Field(min_length=2, max_length=500)
+
+
+class CloseBatchRequest(BaseModel):
+    actor: str = Field(min_length=1, max_length=120)
+    override_reason: str | None = None
+    force_override: bool = False
+
+
+class BoxScanOut(BaseModel):
+    scan_id: str
+    shipment_id: str | None
+    piece_id: str | None
+    barcode: str
+    scan_time: datetime
+    dispatch_batch_id: str | None
+    scan_outcome: str
+    anomaly_note: str | None
+    scanned_by: str | None
+    resolved: bool
+    resolved_by: str | None
+    resolved_reason: str | None
+    model_config = ConfigDict(from_attributes=True)
+
+
+class MissingShipmentOut(BaseModel):
+    shipment_id: str
+    master_awb: str
+    pieces_scanned: int
+    pieces_expected: int
+    missing_barcodes: list[str]
+
+
+class HeldShipmentOut(BaseModel):
+    shipment_id: str
+    master_awb: str
+    hold_reason: str
+
+
+class BatchShipmentItemOut(BaseModel):
+    shipment_id: str
+    master_awb: str
+    order_id: str
+    customer_name: str
+    pincode: str
+    payment_mode: str
+    lifecycle_state: str
+    pieces_scanned: int
+    pieces_expected: int
+    missing_barcodes: list[str]
+    split_authorized: bool
+    split_reason: str | None
+    pieces: list[PieceOut]
+
+
+class BatchSummaryOut(BaseModel):
+    batch_id: str
+    hub_id: str
+    dispatch_date: date
+    cut_off_time: str
+    status: str
+    validation_status: str
+    closed_at: datetime | None
+    override_reason: str | None
+    override_by: str | None
+    shipment_count: int
+    total_expected_pieces: int
+    total_scanned_pieces: int
+    missing_piece_count: int
+    duplicate_count: int
+    excess_count: int
+    foreign_count: int
+    ready_count: int
+    blocked_count: int
+    can_close: bool
+
+
+class BatchDetailOut(BatchSummaryOut):
+    unresolved_excess_count: int
+    unresolved_foreign_count: int
+    blocking_issues: list[str]
+    missing_shipments: list[MissingShipmentOut]
+    held_shipments: list[HeldShipmentOut]
+    shipments: list[BatchShipmentItemOut]
+    scans: list[BoxScanOut]
+
+
+class AuditLogOut(BaseModel):
+    audit_id: str
+    shipment_id: str | None
+    recommendation_id: str | None
+    batch_id: str | None
+    actor: str
+    supervisor_action: str
+    override_reason: str | None
+    from_state: str | None
+    to_state: str | None
+    details: dict | None
+    timestamp: datetime
+    model_config = ConfigDict(from_attributes=True)

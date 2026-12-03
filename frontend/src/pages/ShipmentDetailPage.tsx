@@ -1,0 +1,483 @@
+import { useState } from 'react'
+import { Link, useParams } from 'react-router-dom'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import {
+  Boxes,
+  Lock,
+  Plus,
+  ShieldAlert,
+  Split,
+  Trash2,
+  Unlock,
+} from 'lucide-react'
+import {
+  addShipmentPiece,
+  getAuditLogs,
+  getShipment,
+  hardHoldShipment,
+  releaseHoldShipment,
+  removeShipmentPiece,
+  splitDispatchShipment,
+  transitionShipmentState,
+  updateExpectedBoxes,
+} from '../api'
+import { stateBadgeClass } from './Dashboard'
+
+export default function ShipmentDetailPage() {
+  const { id = '' } = useParams()
+  const qc = useQueryClient()
+
+  const [actor, setActor] = useState('supervisor.ops')
+  const [customChildAwb, setCustomChildAwb] = useState('')
+  const [boxCountInput, setBoxCountInput] = useState<number | null>(null)
+  const [transitionReason, setTransitionReason] = useState('')
+  const [holdReason, setHoldReason] = useState('')
+  const [holdDays, setHoldDays] = useState(2)
+  const [releaseReason, setReleaseReason] = useState('')
+  const [releaseState, setReleaseState] = useState('AT_HUB')
+  const [splitReason, setSplitReason] = useState('')
+  const [actionError, setActionError] = useState<string | null>(null)
+  const [actionInfo, setActionInfo] = useState<string | null>(null)
+
+  const q = useQuery({ queryKey: ['shipment', id], queryFn: () => getShipment(id) })
+  const auditQ = useQuery({
+    queryKey: ['auditLogs', 'shipment', id],
+    queryFn: () => getAuditLogs({ shipment_id: id, limit: 50 }),
+    enabled: Boolean(id),
+  })
+
+  const refreshAll = () => {
+    qc.invalidateQueries({ queryKey: ['shipment', id] })
+    qc.invalidateQueries({ queryKey: ['auditLogs'] })
+    qc.invalidateQueries({ queryKey: ['shipments'] })
+    qc.invalidateQueries({ queryKey: ['batches'] })
+    qc.invalidateQueries({ queryKey: ['summary'] })
+  }
+
+  const onSuccessMsg = (msg: string) => {
+    setActionError(null)
+    setActionInfo(msg)
+    refreshAll()
+  }
+
+  const onErr = (err: Error) => {
+    setActionInfo(null)
+    setActionError(err.message)
+  }
+
+  const addPieceMut = useMutation({
+    mutationFn: () =>
+      addShipmentPiece(id, { child_awb: customChildAwb.trim() || undefined, actor }),
+    onSuccess: (p) => {
+      setCustomChildAwb('')
+      onSuccessMsg(`Added child piece ${p.child_awb}.`)
+    },
+    onError: onErr,
+  })
+
+  const syncBoxesMut = useMutation({
+    mutationFn: (count: number) => updateExpectedBoxes(id, { expected_box_count: count, actor }),
+    onSuccess: (pieces) => {
+      setBoxCountInput(null)
+      onSuccessMsg(`Updated expected box count to ${pieces.length}.`)
+    },
+    onError: onErr,
+  })
+
+  const removePieceMut = useMutation({
+    mutationFn: (pieceId: string) => removeShipmentPiece(id, pieceId, actor),
+    onSuccess: () => onSuccessMsg('Removed unscanned child piece.'),
+    onError: onErr,
+  })
+
+  const transitionMut = useMutation({
+    mutationFn: (targetState: string) =>
+      transitionShipmentState(id, {
+        target_state: targetState,
+        actor,
+        reason: transitionReason.trim() || undefined,
+      }),
+    onSuccess: (updated) => {
+      setTransitionReason('')
+      onSuccessMsg(`Transitioned state to ${updated.lifecycle_state}.`)
+    },
+    onError: onErr,
+  })
+
+  const holdMut = useMutation({
+    mutationFn: () => hardHoldShipment(id, { actor, reason: holdReason, hold_days: holdDays }),
+    onSuccess: (updated) => {
+      setHoldReason('')
+      onSuccessMsg(`Placed ${updated.master_awb} on Hard Hold until ${updated.hold_until}.`)
+    },
+    onError: onErr,
+  })
+
+  const releaseMut = useMutation({
+    mutationFn: () =>
+      releaseHoldShipment(id, { actor, reason: releaseReason, target_state: releaseState }),
+    onSuccess: (updated) => {
+      setReleaseReason('')
+      onSuccessMsg(`Released Hard Hold -> ${updated.lifecycle_state}.`)
+    },
+    onError: onErr,
+  })
+
+  const splitMut = useMutation({
+    mutationFn: () => splitDispatchShipment(id, { actor, override_reason: splitReason }),
+    onSuccess: (updated) => {
+      setSplitReason('')
+      onSuccessMsg(
+        `Authorized Split Dispatch (${updated.pieces_scanned}/${updated.pieces_expected} boxes) -> ${updated.lifecycle_state}.`
+      )
+    },
+    onError: onErr,
+  })
+
+  const s = q.data
+  const isTerminal = s ? ['DISPATCHED', 'SPLIT_DISPATCHED', 'DELIVERED'].includes(s.lifecycle_state) : false
+  const canSplit = Boolean(
+    s &&
+      !isTerminal &&
+      s.lifecycle_state !== 'HELD' &&
+      !s.split_authorized &&
+      s.pieces_expected > 1 &&
+      s.pieces_scanned > 0 &&
+      s.pieces_scanned < s.pieces_expected
+  )
+
+  return (
+    <div className="page">
+      <Link to="/shipments" className="back">
+        ← Back to shipments
+      </Link>
+
+      {q.isLoading && <div className="empty">Loading shipment…</div>}
+      {q.error && <div className="error">Shipment could not be loaded.</div>}
+      {actionError && <div className="error">{actionError}</div>}
+      {actionInfo && <div className="notice">{actionInfo}</div>}
+
+      {s && (
+        <>
+          <div className="heading">
+            <div>
+              <small className="eyebrow">
+                MASTER AWB PROFILE · {s.shipment_id}
+                {s.dispatch_batch_id ? ` · ${s.dispatch_batch_id}` : ''}
+              </small>
+              <h1>{s.master_awb}</h1>
+              <p>
+                {s.customer.name} · {s.customer.customer_type} · {s.customer.pincode}
+              </p>
+            </div>
+            <div className="head-actions">
+              {s.split_authorized && (
+                <span className="state warn">
+                  SPLIT AUTH ({s.split_dispatched_boxes ?? s.pieces_scanned}/{s.pieces_expected})
+                </span>
+              )}
+              <span className={stateBadgeClass(s.lifecycle_state)}>
+                {s.lifecycle_state.replaceAll('_', ' ')}
+              </span>
+            </div>
+          </div>
+
+          <div className="details">
+            <div className="panel">
+              <small>SHIPMENT OVERVIEW</small>
+              {[
+                ['Promised date', s.promised_date],
+                ['Hub arrival', s.hub_arrival_date],
+                ['SLA deadline', s.sla_deadline],
+                ['Hub age', `${s.hub_age_days} days`],
+                ['Early arrival', s.days_early ? `${s.days_early} days` : 'No'],
+                ['Payment', s.payment_mode.toUpperCase()],
+                ['Dispatch batch', s.dispatch_batch_id ?? 'Unassigned'],
+                ['Hold status', s.hold_until ? `Until ${s.hold_until} (${s.hold_reason ?? 'Held'})` : 'None'],
+                ['Size / weight', `${s.shipment_size} · ${s.weight_kg} kg`],
+              ].map(([k, v]) => (
+                <p className="detailrow" key={k}>
+                  <span>{k}</span>
+                  <b>{v}</b>
+                </p>
+              ))}
+            </div>
+
+            <div className="panel">
+              <small>CUSTOMER RECEIVING PROFILE</small>
+              {[
+                ['Customer type', s.customer.customer_type],
+                [
+                  'Receiving days',
+                  s.customer.receiving_days
+                    .map((d) => ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'][d])
+                    .join(', '),
+                ],
+                ['Accepts early', s.customer.accepts_early_delivery],
+                ['Preferred window', s.customer.preferred_time_window],
+                ['Historical attempts', String(s.attempts.length)],
+                ['Expected pieces', String(s.pieces_expected)],
+                ['Scanned pieces', String(s.pieces_scanned)],
+                ['Split authorized', s.split_authorized ? `Yes (${s.split_authorized_by ?? 'supervisor'})` : 'No'],
+              ].map(([k, v]) => (
+                <p className="detailrow" key={k}>
+                  <span>{k}</span>
+                  <b>{v}</b>
+                </p>
+              ))}
+            </div>
+          </div>
+
+          <section>
+            <div className="sectionhead">
+              <div>
+                <small className="eyebrow">MASTER / CHILD PIECE MANAGEMENT</small>
+                <h2>
+                  Child pieces ({s.pieces_scanned}/{s.pieces_expected} scanned)
+                </h2>
+              </div>
+              {!isTerminal && (
+                <div className="inline-controls">
+                  <input
+                    className="input-sm"
+                    type="number"
+                    min={1}
+                    max={50}
+                    value={boxCountInput ?? s.expected_box_count}
+                    onChange={(e) => setBoxCountInput(Number(e.target.value))}
+                  />
+                  <button
+                    type="button"
+                    className="btn xs"
+                    onClick={() => syncBoxesMut.mutate(boxCountInput ?? s.expected_box_count)}
+                    disabled={syncBoxesMut.isPending}
+                  >
+                    Sync expected boxes
+                  </button>
+                  <input
+                    className="input-sm"
+                    value={customChildAwb}
+                    onChange={(e) => setCustomChildAwb(e.target.value)}
+                    placeholder="Optional child AWB"
+                  />
+                  <button
+                    type="button"
+                    className="btn xs primary"
+                    onClick={() => addPieceMut.mutate()}
+                    disabled={addPieceMut.isPending}
+                  >
+                    <Plus size={12} /> Add piece
+                  </button>
+                </div>
+              )}
+            </div>
+            <div className="pieces">
+              {s.pieces.map((p) => (
+                <div className="piece" key={p.piece_id}>
+                  <Boxes size={16} />
+                  <div>
+                    <b>{p.child_awb}</b>
+                    <small>Piece #{p.piece_number}</small>
+                  </div>
+                  <span className={p.scan_status === 'scanned' ? 'good' : 'bad'}>
+                    {p.scan_status}
+                  </span>
+                  {!isTerminal && p.scan_status !== 'scanned' && s.pieces.length > 1 && (
+                    <button
+                      type="button"
+                      className="icon-btn"
+                      title="Remove unscanned piece"
+                      onClick={() => removePieceMut.mutate(p.piece_id)}
+                      disabled={removePieceMut.isPending}
+                    >
+                      <Trash2 size={14} />
+                    </button>
+                  )}
+                </div>
+              ))}
+            </div>
+          </section>
+
+          <section className="details">
+            <div className="panel">
+              <small>BACKEND-ENFORCED STATE TRANSITIONS</small>
+              <div className="stack">
+                <label className="field-inline">
+                  <span>Supervisor actor</span>
+                  <input value={actor} onChange={(e) => setActor(e.target.value)} />
+                </label>
+                <label className="field-inline">
+                  <span>Transition reason</span>
+                  <input
+                    value={transitionReason}
+                    onChange={(e) => setTransitionReason(e.target.value)}
+                    placeholder="Optional audit reason"
+                  />
+                </label>
+                <div className="pills">
+                  {s.allowed_transitions.length === 0 ? (
+                    <small>Terminal state — no further transitions permitted.</small>
+                  ) : (
+                    s.allowed_transitions.map((nextState) => (
+                      <button
+                        key={nextState}
+                        type="button"
+                        className="btn xs"
+                        onClick={() => transitionMut.mutate(nextState)}
+                        disabled={transitionMut.isPending}
+                      >
+                        → {nextState.replaceAll('_', ' ')}
+                      </button>
+                    ))
+                  )}
+                </div>
+              </div>
+            </div>
+
+            <div className="panel">
+              <small>HARD HOLD &amp; AUTHORIZED SPLIT DISPATCH</small>
+              {!isTerminal && s.lifecycle_state !== 'HELD' && (
+                <form
+                  className="stack"
+                  onSubmit={(e) => {
+                    e.preventDefault()
+                    holdMut.mutate()
+                  }}
+                >
+                  <div className="inline-controls">
+                    <input
+                      required
+                      className="input-grow"
+                      value={holdReason}
+                      onChange={(e) => setHoldReason(e.target.value)}
+                      placeholder="Hard Hold reason (detaches from open batch)"
+                    />
+                    <input
+                      type="number"
+                      className="input-num"
+                      min={1}
+                      max={5}
+                      value={holdDays}
+                      onChange={(e) => setHoldDays(Number(e.target.value))}
+                    />
+                    <button type="submit" className="btn xs warn" disabled={holdMut.isPending}>
+                      <Lock size={12} /> Hard Hold
+                    </button>
+                  </div>
+                </form>
+              )}
+
+              {s.lifecycle_state === 'HELD' && (
+                <form
+                  className="stack"
+                  onSubmit={(e) => {
+                    e.preventDefault()
+                    releaseMut.mutate()
+                  }}
+                >
+                  <div className="inline-controls">
+                    <input
+                      required
+                      className="input-grow"
+                      value={releaseReason}
+                      onChange={(e) => setReleaseReason(e.target.value)}
+                      placeholder="Release hold reason"
+                    />
+                    <select
+                      className="select-sm"
+                      value={releaseState}
+                      onChange={(e) => setReleaseState(e.target.value)}
+                    >
+                      <option value="AT_HUB">AT_HUB</option>
+                      <option value="CUSTOMER_CONFIRMED">CUSTOMER_CONFIRMED</option>
+                    </select>
+                    <button type="submit" className="btn xs primary" disabled={releaseMut.isPending}>
+                      <Unlock size={12} /> Release Hold
+                    </button>
+                  </div>
+                </form>
+              )}
+
+              {canSplit && (
+                <form
+                  className="stack mt-sm"
+                  onSubmit={(e) => {
+                    e.preventDefault()
+                    splitMut.mutate()
+                  }}
+                >
+                  <div className="inline-controls">
+                    <input
+                      required
+                      className="input-grow"
+                      value={splitReason}
+                      onChange={(e) => setSplitReason(e.target.value)}
+                      placeholder={`Split override reason (${s.pieces_scanned}/${s.pieces_expected} scanned)`}
+                    />
+                    <button type="submit" className="btn xs primary" disabled={splitMut.isPending}>
+                      <Split size={12} /> Authorize Split Dispatch
+                    </button>
+                  </div>
+                </form>
+              )}
+
+              {!canSplit && !isTerminal && s.lifecycle_state !== 'HELD' && (
+                <p className="muted-note">
+                  <ShieldAlert size={13} /> Split dispatch becomes available when a multi-piece shipment has partial scans (1 to {Math.max(1, s.pieces_expected - 1)} boxes).
+                </p>
+              )}
+            </div>
+          </section>
+
+          <section>
+            <div className="sectionhead">
+              <div>
+                <small className="eyebrow">SUPERVISOR AUDIT TRAIL</small>
+                <h2>Shipment audit history</h2>
+              </div>
+              <small>{(auditQ.data ?? []).length} EVENTS</small>
+            </div>
+            <div className="tablebox">
+              <table>
+                <thead>
+                  <tr>
+                    <th>TIMESTAMP</th>
+                    <th>ACTION</th>
+                    <th>ACTOR</th>
+                    <th>TRANSITION</th>
+                    <th>REASON</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {(auditQ.data ?? []).length === 0 ? (
+                    <tr>
+                      <td colSpan={5} className="empty">
+                        No audit events recorded for this shipment yet.
+                      </td>
+                    </tr>
+                  ) : (
+                    (auditQ.data ?? []).map((log) => (
+                      <tr key={log.audit_id}>
+                        <td className="mono">{log.timestamp.replace('T', ' ')}</td>
+                        <td>
+                          <span className="state">{log.supervisor_action}</span>
+                        </td>
+                        <td>{log.actor}</td>
+                        <td className="mono">
+                          {log.from_state || log.to_state
+                            ? `${log.from_state ?? '—'} → ${log.to_state ?? '—'}`
+                            : '—'}
+                        </td>
+                        <td>{log.override_reason ?? '—'}</td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </section>
+        </>
+      )}
+    </div>
+  )
+}
