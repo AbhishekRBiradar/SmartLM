@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useMemo, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import {
@@ -6,14 +6,26 @@ import {
   ArrowUpRight,
   Boxes,
   CalendarClock,
-  CheckCircle2,
   Package,
   Search,
   ShieldAlert,
   ShieldCheck,
 } from 'lucide-react'
+import {
+  Bar,
+  BarChart,
+  Cell,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from 'recharts'
 import { getShipments, getSummary } from '../api'
+import { AnimatedNumber } from '../components/AnimatedNumber'
+import { ShipmentInspector, stateBadgeClass } from '../components/ShipmentInspector'
 import type { Shipment } from '../types'
+
+export { stateBadgeClass }
 
 export function Metric({
   label,
@@ -21,15 +33,41 @@ export function Metric({
   note,
   icon: Icon,
   tone = 'teal',
+  onClick,
+  active = false,
 }: {
   label: string
-  value: string | number
+  value: React.ReactNode
   note: string
   icon: React.ComponentType<{ size?: number }>
   tone?: string
+  onClick?: () => void
+  active?: boolean
 }) {
+  const handleMove = (e: React.MouseEvent<HTMLDivElement>) => {
+    const rect = e.currentTarget.getBoundingClientRect()
+    e.currentTarget.style.setProperty('--mx', `${e.clientX - rect.left}px`)
+    e.currentTarget.style.setProperty('--my', `${e.clientY - rect.top}px`)
+  }
+
   return (
-    <div className="metric">
+    <div
+      className={`metric spotlight-card${onClick ? ' clickable' : ''}${active ? ' metric-active' : ''}`}
+      onMouseMove={handleMove}
+      onClick={onClick}
+      role={onClick ? 'button' : undefined}
+      tabIndex={onClick ? 0 : undefined}
+      onKeyDown={
+        onClick
+          ? (e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault()
+                onClick()
+              }
+            }
+          : undefined
+      }
+    >
       <div className={`metricicon ${tone}`}>
         <Icon size={18} />
       </div>
@@ -40,32 +78,91 @@ export function Metric({
   )
 }
 
-export function stateBadgeClass(state: string): string {
-  if (state === 'READY_FOR_DISPATCH' || state === 'DISPATCHED' || state === 'DELIVERED') {
-    return 'state ok'
-  }
-  if (state === 'DISPATCH_BLOCKED') return 'state danger'
-  if (state === 'HELD' || state === 'SPLIT_DISPATCHED') return 'state warn'
-  return 'state'
+function ChartTooltip({
+  active,
+  payload,
+}: {
+  active?: boolean
+  payload?: Array<{ value?: number; payload?: { label?: string } }>
+}) {
+  if (!active || !payload?.length) return null
+  const item = payload[0]
+  return (
+    <div className="chart-tooltip">
+      <small>{item.payload?.label}</small>
+      <b>{item.value} shipments</b>
+    </div>
+  )
 }
+
+type QueueTab = 'ALL' | 'PARTIAL' | 'BLOCKED' | 'HELD' | 'EARLY' | 'READY'
 
 export default function Dashboard() {
   const [search, setSearch] = useState('')
+  const [tab, setTab] = useState<QueueTab>('ALL')
+  const [selectedId, setSelectedId] = useState<string | null>('DEMO-4471')
+
   const summary = useQuery({ queryKey: ['summary'], queryFn: getSummary })
   const shipments = useQuery({
     queryKey: ['shipments', 'dashboard', search],
     queryFn: () => getShipments({ search, limit: 200 }),
   })
-  const rows = shipments.data ?? []
+
+  const allRows = shipments.data ?? []
+
+  const filteredRows = useMemo(() => {
+    return allRows.filter((s) => {
+      if (tab === 'BLOCKED') return s.lifecycle_state === 'DISPATCH_BLOCKED'
+      if (tab === 'HELD') return s.lifecycle_state === 'HELD'
+      if (tab === 'READY') return s.lifecycle_state === 'READY_FOR_DISPATCH'
+      if (tab === 'EARLY') return s.days_early > 0
+      if (tab === 'PARTIAL') return s.pieces_scanned < s.pieces_expected
+      return true
+    })
+  }, [allRows, tab])
+
+  const chartData = useMemo(() => {
+    const counts = {
+      AT_HUB: 0,
+      CONFIRMED: 0,
+      READY: 0,
+      BLOCKED: 0,
+      HELD: 0,
+    }
+    for (const s of allRows) {
+      if (s.lifecycle_state === 'AT_HUB') counts.AT_HUB += 1
+      else if (s.lifecycle_state === 'CUSTOMER_CONFIRMED') counts.CONFIRMED += 1
+      else if (s.lifecycle_state === 'READY_FOR_DISPATCH') counts.READY += 1
+      else if (s.lifecycle_state === 'DISPATCH_BLOCKED') counts.BLOCKED += 1
+      else if (s.lifecycle_state === 'HELD') counts.HELD += 1
+    }
+    return [
+      { label: 'AT HUB', count: counts.AT_HUB, color: '#00aebb' },
+      { label: 'CONFIRMED', count: counts.CONFIRMED, color: '#6eb5d0' },
+      { label: 'READY', count: counts.READY, color: '#45c79e' },
+      { label: 'HELD', count: counts.HELD, color: '#e6b95e' },
+      { label: 'BLOCKED', count: counts.BLOCKED, color: '#e77d70' },
+    ]
+  }, [allRows])
+
+  const activeInspectorId = useMemo(() => {
+    if (!selectedId) return null
+    if (allRows.length === 0) return selectedId
+    if (allRows.some((r) => r.shipment_id === selectedId)) return selectedId
+    return allRows[0].shipment_id
+  }, [selectedId, allRows])
+
   const error = summary.error || shipments.error
 
   return (
     <div className="page">
       <div className="heading">
         <div>
-          <small className="eyebrow">SATURDAY OPERATIONS · PHASE 2 INTEGRITY</small>
+          <small className="eyebrow">FREIGHT_COMMAND · HUB TELEMETRY</small>
           <h1>Operations command</h1>
-          <p>Monitor hub inventory, dispatch readiness, blocked batches, and operational holds.</p>
+          <p>
+            Inspect hub telemetry, filter blocked or partial loads, and take immediate integrity actions without leaving the queue.
+          </p>
         </div>
         <div className="head-actions">
           <Link className="btn primary" to="/dispatch">
@@ -85,169 +182,253 @@ export default function Dashboard() {
       <div className="metrics">
         <Metric
           label="AT HUB"
-          value={summary.data?.total_at_hub ?? '—'}
-          note="Active hub inventory"
+          value={<AnimatedNumber value={summary.data?.total_at_hub} />}
+          note="Click to view full active queue"
           icon={Package}
+          active={tab === 'ALL'}
+          onClick={() => setTab('ALL')}
         />
         <Metric
           label="READY FOR DISPATCH"
-          value={summary.data?.ready_for_dispatch ?? '—'}
-          note={`${summary.data?.open_batches ?? 0} open batch(es)`}
+          value={<AnimatedNumber value={summary.data?.ready_for_dispatch} />}
+          note={`${summary.data?.open_batches ?? 0} open batch(es) · Click to filter`}
           icon={ShieldCheck}
           tone="blue"
+          active={tab === 'READY'}
+          onClick={() => setTab((prev) => (prev === 'READY' ? 'ALL' : 'READY'))}
         />
         <Metric
-          label="HELD / AGING"
-          value={`${summary.data?.held_shipments ?? '—'} / ${summary.data?.aging_alerts ?? '—'}`}
-          note="Hard Hold / 3+ days at hub"
+          label="HELD / EARLY"
+          value={
+            <>
+              <AnimatedNumber value={summary.data?.held_shipments} /> /{' '}
+              <AnimatedNumber value={summary.data?.early_arrivals} />
+            </>
+          }
+          note="Hard Hold / Early arrivals · Click to filter held"
           icon={AlertTriangle}
           tone="amber"
+          active={tab === 'HELD'}
+          onClick={() => setTab((prev) => (prev === 'HELD' ? 'ALL' : 'HELD'))}
         />
         <Metric
           label="BLOCKED / SLA"
-          value={`${summary.data?.dispatch_blocked ?? '—'} / ${summary.data?.sla_critical ?? '—'}`}
-          note="Dispatch blocked / SLA critical"
+          value={
+            <>
+              <AnimatedNumber value={summary.data?.dispatch_blocked} /> /{' '}
+              <AnimatedNumber value={summary.data?.sla_critical} />
+            </>
+          }
+          note="Dispatch blocked / SLA critical · Click to filter"
           icon={ShieldAlert}
           tone="red"
+          active={tab === 'BLOCKED'}
+          onClick={() => setTab((prev) => (prev === 'BLOCKED' ? 'ALL' : 'BLOCKED'))}
         />
       </div>
 
-      <div className="split">
+      <div className="bento-telemetry">
         <div className="panel">
-          <small>PAYMENT MIX &amp; EARLY ARRIVALS</small>
-          <p>
-            COD <b>{summary.data?.cod_shipments ?? '—'}</b>
-          </p>
-          <p>
-            PREPAID <b>{summary.data?.prepaid_shipments ?? '—'}</b>
-          </p>
-          <p>
-            EARLY ARRIVALS <b>{summary.data?.early_arrivals ?? '—'}</b>
-          </p>
-        </div>
-        <div className="panel">
-          <small>HUB CAPACITY UTILIZATION</small>
-          <strong>{summary.data?.hub_occupancy_pct ?? '—'}%</strong>
-          <div className="bar">
-            <i style={{ width: `${Math.min(100, summary.data?.hub_occupancy_pct ?? 0)}%` }} />
+          <div className="inspector-card-head">
+            <small>HUB LIFECYCLE DISTRIBUTION</small>
+            <small className="mono">{allRows.length} ACTIVE</small>
           </div>
-          <p>Estimated from shipment size · Threshold 85%</p>
+          <div className="chart-wrap">
+            <ResponsiveContainer width="100%" height={150}>
+              <BarChart data={chartData} margin={{ top: 8, right: 8, left: -24, bottom: 0 }}>
+                <XAxis
+                  dataKey="label"
+                  tick={{ fill: '#7d8075', fontSize: 10, fontFamily: 'DM Mono' }}
+                  axisLine={false}
+                  tickLine={false}
+                />
+                <YAxis
+                  tick={{ fill: '#7d8075', fontSize: 10, fontFamily: 'DM Mono' }}
+                  axisLine={false}
+                  tickLine={false}
+                  allowDecimals={false}
+                />
+                <Tooltip cursor={{ fill: 'rgba(255,255,255,0.03)' }} content={<ChartTooltip />} />
+                <Bar dataKey="count" radius={[5, 5, 0, 0]} maxBarSize={38}>
+                  {chartData.map((entry) => (
+                    <Cell key={entry.label} fill={entry.color} />
+                  ))}
+                </Bar>
+              </BarChart>
+            </ResponsiveContainer>
+          </div>
+        </div>
+
+        <div className="panel stack">
+          <div>
+            <small>HUB CAPACITY UTILIZATION</small>
+            <div className="cap-row">
+              <strong>
+                <AnimatedNumber value={summary.data?.hub_occupancy_pct} decimals={1} suffix="%" />
+              </strong>
+              <span className="mono-chip">Threshold 85%</span>
+            </div>
+            <div className="bar">
+              <i style={{ width: `${Math.min(100, summary.data?.hub_occupancy_pct ?? 0)}%` }} />
+            </div>
+          </div>
+          <div className="mix-grid">
+            <div className="mix-cell">
+              <small>COD</small>
+              <b>
+                <AnimatedNumber value={summary.data?.cod_shipments} />
+              </b>
+            </div>
+            <div className="mix-cell">
+              <small>PREPAID</small>
+              <b>
+                <AnimatedNumber value={summary.data?.prepaid_shipments} />
+              </b>
+            </div>
+            <div className="mix-cell">
+              <small>AGING 3D+</small>
+              <b>
+                <AnimatedNumber value={summary.data?.aging_alerts} />
+              </b>
+            </div>
+          </div>
         </div>
       </div>
 
-      <section>
-        <div className="sectionhead">
-          <div>
-            <small className="eyebrow">LIVE FROM THE DATABASE</small>
-            <h2>Active hub inventory</h2>
-            <p>Click any Master AWB to manage child pieces, Hard Hold, or state transitions.</p>
+      <div className="command-workspace">
+        <section className="queue-column">
+          <div className="sectionhead">
+            <div>
+              <small className="eyebrow">QUEUE_LIVE · CLICK ROW TO INSPECT</small>
+              <h2>Freight queue ({filteredRows.length})</h2>
+            </div>
+            <div className="pills">
+              {(['ALL', 'PARTIAL', 'BLOCKED', 'HELD', 'EARLY', 'READY'] as QueueTab[]).map((t) => (
+                <button
+                  key={t}
+                  type="button"
+                  className={tab === t ? 'pill active' : 'pill'}
+                  onClick={() => setTab(t)}
+                >
+                  {t}
+                </button>
+              ))}
+            </div>
           </div>
-          <small>{rows.length} RECORDS</small>
-        </div>
-        <div className="tools">
-          <div className="search">
-            <Search size={15} />
-            <input
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder="Search AWB, customer or pincode"
-            />
+
+          <div className="tools">
+            <div className="search">
+              <Search size={15} />
+              <input
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Filter AWB, customer, or pincode…"
+              />
+            </div>
+            <small>● INTERACTIVE INSPECTOR LINKED</small>
           </div>
-          <small>● SYNTHETIC DATA</small>
-        </div>
-        <div className="tablebox">
-          <table>
-            <thead>
-              <tr>
-                <th>SHIPMENT / AWB</th>
-                <th>CUSTOMER</th>
-                <th>PAYMENT</th>
-                <th>BATCH</th>
-                <th>HUB AGE</th>
-                <th>BOXES</th>
-                <th>STATE</th>
-                <th />
-              </tr>
-            </thead>
-            <tbody>
-              {shipments.isLoading ? (
+
+          <div className="tablebox">
+            <table>
+              <thead>
                 <tr>
-                  <td colSpan={8} className="empty">
-                    Loading shipment records…
-                  </td>
+                  <th>WAYBILL / ORDER #</th>
+                  <th>CLIENT / PIN</th>
+                  <th>TYPE / AMOUNT</th>
+                  <th>DISPATCH CENTER</th>
+                  <th>NSL / REMARKS</th>
+                  <th>MPS / DWS WT</th>
+                  <th>CURRENT STATUS</th>
+                  <th />
                 </tr>
-              ) : rows.length === 0 ? (
-                <tr>
-                  <td colSpan={8} className="empty">
-                    No shipments match this search.
-                  </td>
-                </tr>
-              ) : (
-                rows.slice(0, 60).map((s: Shipment) => (
-                  <tr key={s.shipment_id}>
-                    <td>
-                      <Link className="awb" to={`/shipments/${s.shipment_id}`}>
-                        {s.master_awb}
-                        <small>{s.shipment_id}</small>
-                      </Link>
-                    </td>
-                    <td>
-                      {s.customer_name}
-                      <small>
-                        {s.customer_type} · {s.pincode}
-                      </small>
-                    </td>
-                    <td>
-                      <span className={`pay ${s.payment_mode}`}>{s.payment_mode.toUpperCase()}</span>
-                    </td>
-                    <td>
-                      {s.dispatch_batch_id ? (
-                        <span className="mono-chip">{s.dispatch_batch_id}</span>
-                      ) : (
-                        <small>Unassigned</small>
-                      )}
-                    </td>
-                    <td>
-                      <span
-                        className={
-                          s.hub_age_days >= 5 ? 'age high' : s.hub_age_days >= 3 ? 'age mid' : 'age'
-                        }
-                      >
-                        {s.hub_age_days}d
-                      </span>
-                    </td>
-                    <td>
-                      <span className={s.pieces_scanned < s.pieces_expected ? 'bad' : 'good'}>
-                        {s.pieces_scanned}/{s.pieces_expected}
-                      </span>
-                    </td>
-                    <td>
-                      <span className={stateBadgeClass(s.lifecycle_state)}>
-                        {s.lifecycle_state.replaceAll('_', ' ')}
-                      </span>
-                    </td>
-                    <td>
-                      <Link to={`/shipments/${s.shipment_id}`}>
-                        <ArrowUpRight size={15} />
-                      </Link>
+              </thead>
+              <tbody>
+                {shipments.isLoading ? (
+                  <tr>
+                    <td colSpan={8} className="empty">
+                      Loading shipment records…
                     </td>
                   </tr>
-                ))
-              )}
-            </tbody>
-          </table>
-        </div>
-        <div className="foot">Showing up to 60 of {rows.length} matching shipments · Values are synthetic.</div>
-      </section>
+                ) : filteredRows.length === 0 ? (
+                  <tr>
+                    <td colSpan={8} className="empty">
+                      No shipments match this filter.
+                    </td>
+                  </tr>
+                ) : (
+                  filteredRows.slice(0, 60).map((s: Shipment) => {
+                    const isSelected = activeInspectorId === s.shipment_id
+                    return (
+                      <tr
+                        key={s.shipment_id}
+                        className={isSelected ? 'row-selected' : 'row-interactive'}
+                        onClick={() => setSelectedId(s.shipment_id)}
+                      >
+                        <td>
+                          <span className="awb">{s.master_awb}</span>
+                          <small>{s.order_id}</small>
+                        </td>
+                        <td>
+                          {s.customer_name}
+                          <small>
+                            {s.city} · {s.region} · {s.pincode}
+                          </small>
+                        </td>
+                        <td>
+                          <span className={`pay ${s.payment_mode}`}>
+                            {s.payment_mode === 'cod' ? 'COD' : 'PRE-PAID'}
+                          </span>
+                          <small>
+                            ₹{s.order_value}
+                            {s.cod_amount > 0 ? ` · COD ₹${s.cod_amount}` : ''}
+                          </small>
+                        </td>
+                        <td>
+                          <span className="center-name">{s.dispatch_center}</span>
+                          <small>
+                            {s.dispatch_batch_id ? `Batch ${s.dispatch_batch_id}` : `Hub ${s.parent_dispatch_center}`}
+                          </small>
+                        </td>
+                        <td>
+                          <span className="mono-chip">{s.nsl_current_code}</span>
+                          <small className="remark-cell">{s.remarks}</small>
+                        </td>
+                        <td>
+                          <span className={s.pieces_scanned < s.pieces_expected ? 'bad' : 'good'}>
+                            {s.pieces_scanned}/{s.pieces_expected} MPS
+                          </span>
+                          <small>
+                            {s.dws_weight_g}g · MoT {s.mot_of_transport}
+                          </small>
+                        </td>
+                        <td>
+                          <span className={stateBadgeClass(s.lifecycle_state)}>
+                            {s.current_status} · {s.status_type}
+                          </span>
+                          <small>{s.lifecycle_state.replaceAll('_', ' ')}</small>
+                        </td>
+                        <td onClick={(e) => e.stopPropagation()}>
+                          <Link
+                            to={`/shipments/${s.shipment_id}`}
+                            className="icon-btn"
+                            title="Open full profile"
+                          >
+                            <ArrowUpRight size={15} />
+                          </Link>
+                        </td>
+                      </tr>
+                    )
+                  })
+                )}
+              </tbody>
+            </table>
+          </div>
+          <div className="foot">
+            Showing up to 60 of {filteredRows.length} matching loads · Select any row to inspect &amp; act on the right.
+          </div>
+        </section>
 
-      <div className="phase">
-        <CheckCircle2 size={17} />
-        <div>
-          <b>Phase 2 Operational Integrity is active.</b>
-          <small>
-            Master AWB/piece controls, barcode anomaly detection, closure gates, Hard Hold, Split Dispatch, and supervisor audit logging are enforced on the backend.
-          </small>
-        </div>
+        <ShipmentInspector shipmentId={activeInspectorId} onClose={() => setSelectedId(null)} />
       </div>
     </div>
   )

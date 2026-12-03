@@ -56,6 +56,23 @@ class ShipmentListItem(BaseModel):
     hold_reason: str | None = None
     split_authorized: bool = False
     split_dispatched_boxes: int | None = None
+    city: str = "Bengaluru"
+    region: str = "S"
+    dispatch_center: str = "BLR_Central_L (Karnataka)"
+    in_center: str = "BLR_Nelamangala_H (Karnataka)"
+    parent_dispatch_center: str = "BLR_Hoskote_GW (Karnataka)"
+    scan_location: str = "BLR_Central_L (Karnataka)"
+    nsl_current_code: str = "X-IBD3F"
+    nsl_codes: str = ""
+    current_status: str = "Pending"
+    status_type: str = "Undelivered"
+    remarks: str = ""
+    mot_of_transport: str = "S"
+    billing_mode: str = "S"
+    dws_weight_g: int = 1000
+    dimensions_cm: str = "32.0 × 24.0 × 14.0 cm"
+    package_contents: str = ""
+    attempt_count: int = 0
 
 
 class ShipmentDetail(ShipmentListItem):
@@ -257,3 +274,22 @@ class AuditLogOut(BaseModel):
     details: dict | None
     timestamp: datetime
     model_config = ConfigDict(from_attributes=True)
+
+
+class DelhiveryCsvImportRequest(BaseModel):
+    csv_text: str = Field(min_length=1)
+    filename: str = "delhivery.csv"
+    actor: str = Field(default="supervisor", min_length=1, max_length=120)
+    auto_assign_batches: bool = True
+
+
+class DelhiveryCsvImportResult(BaseModel):
+    filename: str
+    rows_processed: int
+    created_shipments: int
+    updated_shipments: int
+    pieces_linked: int
+    mps_shipments: int
+    missing_piece_placeholders: int
+    warnings: list[str]
+    master_awbs: list[str]

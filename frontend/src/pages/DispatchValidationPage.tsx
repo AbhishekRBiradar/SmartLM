@@ -1,16 +1,18 @@
-import { useState } from 'react'
-import { Link } from 'react-router-dom'
+import { useEffect, useState } from 'react'
+import { Link, useSearchParams } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   AlertTriangle,
   Boxes,
   CheckCircle2,
+  Download,
   Lock,
   Plus,
   ScanBarcode,
   ShieldAlert,
   Split,
   Trash2,
+  X,
 } from 'lucide-react'
 import {
   assignBatchShipments,
@@ -19,6 +21,7 @@ import {
   getAuditLogs,
   getBatchDetail,
   getBatches,
+  getDelhiveryExportUrl,
   getShipments,
   hardHoldShipment,
   removeBatchShipment,
@@ -27,8 +30,11 @@ import {
   splitDispatchShipment,
   validateBatch,
 } from '../api'
+import { AnimatedNumber } from '../components/AnimatedNumber'
+import { stateBadgeClass } from '../components/ShipmentInspector'
+import { useToast } from '../components/ToastContext'
 import type { BoxScan } from '../types'
-import { Metric, stateBadgeClass } from './Dashboard'
+import { Metric } from './Dashboard'
 
 function scanOutcomeClass(outcome: string): string {
   if (outcome === 'matched') return 'good'
@@ -39,22 +45,29 @@ function scanOutcomeClass(outcome: string): string {
 
 export default function DispatchValidationPage() {
   const qc = useQueryClient()
-  const [selectedBatchId, setSelectedBatchId] = useState('')
+  const { pushToast } = useToast()
+  const [searchParams, setSearchParams] = useSearchParams()
+  const urlBatch = searchParams.get('batch') || ''
+
+  const [selectedBatchId, setSelectedBatchId] = useState(urlBatch)
   const [actor, setActor] = useState('supervisor.ops')
   const [barcode, setBarcode] = useState('')
   const [lastScan, setLastScan] = useState<BoxScan | null>(null)
+  const [scanPulse, setScanPulse] = useState(0)
   const [overrideReason, setOverrideReason] = useState('')
   const [resolveNote, setResolveNote] = useState<Record<string, string>>({})
   const [assignId, setAssignId] = useState('')
-  const [inlinePrompt, setInlinePrompt] = useState<{
+  const [modalPrompt, setModalPrompt] = useState<{
     mode: 'hold' | 'split'
     shipmentId: string
     masterAwb: string
   } | null>(null)
-  const [inlineReason, setInlineReason] = useState('')
-  const [inlineHoldDays, setInlineHoldDays] = useState(2)
-  const [errorMsg, setErrorMsg] = useState<string | null>(null)
-  const [infoMsg, setInfoMsg] = useState<string | null>(null)
+  const [modalReason, setModalReason] = useState('')
+  const [modalHoldDays, setModalHoldDays] = useState(2)
+
+  useEffect(() => {
+    if (urlBatch) setSelectedBatchId(urlBatch)
+  }, [urlBatch])
 
   const batchesQ = useQuery({ queryKey: ['batches'], queryFn: getBatches })
   const activeBatchId = selectedBatchId || batchesQ.data?.[0]?.batch_id || ''
@@ -87,46 +100,55 @@ export default function DispatchValidationPage() {
   const createBatchMut = useMutation({
     mutationFn: () => createBatch({ actor }),
     onSuccess: (created) => {
-      setErrorMsg(null)
-      setInfoMsg(`Created dispatch batch ${created.batch_id}.`)
       setSelectedBatchId(created.batch_id)
+      setSearchParams({ batch: created.batch_id })
       invalidate()
+      pushToast({
+        tone: 'success',
+        title: `Created batch ${created.batch_id}`,
+        detail: `Cut-off ${created.cut_off_time} · Open for scanning`,
+      })
     },
-    onError: (e: Error) => {
-      setInfoMsg(null)
-      setErrorMsg(e.message)
-    },
+    onError: (e: Error) =>
+      pushToast({ tone: 'error', title: 'Batch creation failed', detail: e.message }),
   })
 
   const scanMut = useMutation({
     mutationFn: (code: string) => scanBatchBarcode(activeBatchId, { barcode: code, actor }),
     onSuccess: (scan) => {
-      setErrorMsg(null)
       setLastScan(scan)
+      setScanPulse((n) => n + 1)
       setBarcode('')
       invalidate()
+      pushToast({
+        tone:
+          scan.scan_outcome === 'matched'
+            ? 'success'
+            : scan.scan_outcome === 'duplicate'
+              ? 'warn'
+              : 'error',
+        title: `${scan.scan_outcome.toUpperCase()} · ${scan.barcode}`,
+        detail: scan.anomaly_note ?? 'Box verified and marked scanned.',
+      })
     },
-    onError: (e: Error) => {
-      setInfoMsg(null)
-      setErrorMsg(e.message)
-    },
+    onError: (e: Error) =>
+      pushToast({ tone: 'error', title: 'Scan rejected', detail: e.message }),
   })
 
   const validateMut = useMutation({
     mutationFn: () => validateBatch(activeBatchId, actor),
     onSuccess: (res) => {
-      setErrorMsg(null)
-      setInfoMsg(
-        res.can_close
-          ? `Batch ${res.batch_id} passed validation and is ready to close.`
-          : `Validation flagged ${res.blocking_issues.length} blocking issue(s).`
-      )
       invalidate()
+      pushToast({
+        tone: res.can_close ? 'success' : 'warn',
+        title: res.can_close ? `${res.batch_id} cleared` : `${res.batch_id} blocked`,
+        detail: res.can_close
+          ? 'All integrity gates passed.'
+          : `${res.blocking_issues.length} blocking issue(s) detected.`,
+      })
     },
-    onError: (e: Error) => {
-      setInfoMsg(null)
-      setErrorMsg(e.message)
-    },
+    onError: (e: Error) =>
+      pushToast({ tone: 'error', title: 'Validation error', detail: e.message }),
   })
 
   const closeMut = useMutation({
@@ -137,17 +159,17 @@ export default function DispatchValidationPage() {
         force_override: Boolean(overrideReason.trim()),
       }),
     onSuccess: (res) => {
-      setErrorMsg(null)
       setOverrideReason('')
-      setInfoMsg(
-        `Batch ${res.batch_id} closed (${res.validation_status}). ${res.shipment_count} shipment(s) dispatched.`
-      )
       invalidate()
+      pushToast({
+        tone: 'success',
+        title: `${res.batch_id} closed (${res.validation_status})`,
+        detail: `${res.shipment_count} shipment(s) dispatched cleanly.`,
+      })
     },
     onError: (e: Error) => {
-      setInfoMsg(null)
-      setErrorMsg(e.message)
       invalidate()
+      pushToast({ tone: 'error', title: 'Closure blocked by integrity gate', detail: e.message })
     },
   })
 
@@ -155,65 +177,75 @@ export default function DispatchValidationPage() {
     mutationFn: (shipmentId: string) =>
       assignBatchShipments(activeBatchId, { shipment_ids: [shipmentId], actor }),
     onSuccess: () => {
-      setErrorMsg(null)
       setAssignId('')
-      setInfoMsg(`Assigned shipment to ${activeBatchId}.`)
       invalidate()
+      pushToast({ tone: 'info', title: `Assigned load to ${activeBatchId}` })
     },
-    onError: (e: Error) => setErrorMsg(e.message),
+    onError: (e: Error) =>
+      pushToast({ tone: 'error', title: 'Assignment failed', detail: e.message }),
   })
 
   const unassignMut = useMutation({
     mutationFn: (shipmentId: string) => removeBatchShipment(activeBatchId, shipmentId, actor),
     onSuccess: () => {
-      setErrorMsg(null)
-      setInfoMsg(`Removed shipment from ${activeBatchId}.`)
       invalidate()
+      pushToast({ tone: 'info', title: `Removed load from ${activeBatchId}` })
     },
-    onError: (e: Error) => setErrorMsg(e.message),
+    onError: (e: Error) =>
+      pushToast({ tone: 'error', title: 'Could not unassign', detail: e.message }),
   })
 
   const resolveMut = useMutation({
     mutationFn: ({ scanId, reason }: { scanId: string; reason: string }) =>
       resolveScanAnomaly(activeBatchId, scanId, { actor, reason }),
     onSuccess: (scan) => {
-      setErrorMsg(null)
-      setInfoMsg(`Resolved ${scan.scan_outcome} anomaly for ${scan.barcode}.`)
       invalidate()
+      pushToast({
+        tone: 'success',
+        title: `Anomaly resolved · ${scan.barcode}`,
+        detail: scan.resolved_reason ?? undefined,
+      })
     },
-    onError: (e: Error) => setErrorMsg(e.message),
+    onError: (e: Error) =>
+      pushToast({ tone: 'error', title: 'Resolution failed', detail: e.message }),
   })
 
-  const inlineActionMut = useMutation({
+  const modalActionMut = useMutation({
     mutationFn: async () => {
-      if (!inlinePrompt) return
-      if (inlinePrompt.mode === 'hold') {
-        await hardHoldShipment(inlinePrompt.shipmentId, {
+      if (!modalPrompt) return
+      if (modalPrompt.mode === 'hold') {
+        await hardHoldShipment(modalPrompt.shipmentId, {
           actor,
-          reason: inlineReason,
-          hold_days: inlineHoldDays,
+          reason: modalReason,
+          hold_days: modalHoldDays,
         })
       } else {
-        await splitDispatchShipment(inlinePrompt.shipmentId, {
+        await splitDispatchShipment(modalPrompt.shipmentId, {
           actor,
-          override_reason: inlineReason,
+          override_reason: modalReason,
         })
       }
     },
     onSuccess: () => {
-      const doneMode = inlinePrompt?.mode
-      const doneAwb = inlinePrompt?.masterAwb
-      setInlinePrompt(null)
-      setInlineReason('')
-      setErrorMsg(null)
-      setInfoMsg(
-        doneMode === 'hold'
-          ? `Placed ${doneAwb} on Hard Hold and detached from ${activeBatchId}.`
-          : `Authorized Split Dispatch for ${doneAwb}.`
-      )
+      const doneMode = modalPrompt?.mode
+      const doneAwb = modalPrompt?.masterAwb
+      setModalPrompt(null)
+      setModalReason('')
       invalidate()
+      pushToast({
+        tone: doneMode === 'hold' ? 'warn' : 'success',
+        title:
+          doneMode === 'hold'
+            ? `Hard Hold · ${doneAwb}`
+            : `Split Dispatch Authorized · ${doneAwb}`,
+        detail:
+          doneMode === 'hold'
+            ? `Detached from ${activeBatchId} and held at hub.`
+            : 'Ready for split closure.',
+      })
     },
-    onError: (e: Error) => setErrorMsg(e.message),
+    onError: (e: Error) =>
+      pushToast({ tone: 'error', title: 'Action denied', detail: e.message }),
   })
 
   const batch = detailQ.data
@@ -224,18 +256,25 @@ export default function DispatchValidationPage() {
   const quickMissingBarcodes =
     batch?.shipments.flatMap((s) => s.missing_barcodes).slice(0, 4) ?? []
   const quickScannedBarcode =
-    batch?.shipments.flatMap((s) => s.pieces.filter((p) => p.scan_status === 'scanned').map((p) => p.child_awb))[0] ??
-    null
-  const quickExcessSample = batch?.shipments[0] ? `${batch.shipments[0].master_awb}-B99` : 'SLM-4471-B99'
+    batch?.shipments.flatMap((s) =>
+      s.pieces.filter((p) => p.scan_status === 'scanned').map((p) => p.child_awb)
+    )[0] ?? null
+  const quickExcessSample = batch?.shipments[0]
+    ? `${batch.shipments[0].master_awb}-B99`
+    : 'SLM-4471-B99'
+
+  const scanPct = batch
+    ? Math.round((batch.total_scanned_pieces / Math.max(1, batch.total_expected_pieces)) * 100)
+    : 0
 
   return (
     <div className="page">
       <div className="heading">
         <div>
-          <small className="eyebrow">PHASE 2 · OPERATIONAL INTEGRITY GATE</small>
+          <small className="eyebrow">OPERATIONAL_INTEGRITY · BARCODE &amp; CLOSURE GATE</small>
           <h1>Dispatch validation</h1>
           <p>
-            Scan child pieces, catch missing/duplicate/excess/foreign barcodes, apply Hard Hold or Split Dispatch, and enforce batch closure.
+            Scan child pieces at the loading bay, resolve duplicate/excess/foreign alerts, apply Hard Hold or Split Dispatch, and close batches cleanly.
           </p>
         </div>
         <div className="head-actions">
@@ -250,6 +289,7 @@ export default function DispatchValidationPage() {
             value={activeBatchId}
             onChange={(e) => {
               setSelectedBatchId(e.target.value)
+              setSearchParams({ batch: e.target.value })
               setLastScan(null)
             }}
           >
@@ -259,6 +299,15 @@ export default function DispatchValidationPage() {
               </option>
             ))}
           </select>
+          {activeBatchId && (
+            <a
+              className="btn"
+              href={getDelhiveryExportUrl({ batch_id: activeBatchId, include_history: true })}
+              download
+            >
+              <Download size={14} /> Export Batch CSV
+            </a>
+          )}
           <button
             type="button"
             className="btn primary"
@@ -270,9 +319,6 @@ export default function DispatchValidationPage() {
         </div>
       </div>
 
-      {errorMsg && <div className="error">{errorMsg}</div>}
-      {infoMsg && <div className="notice">{infoMsg}</div>}
-
       {batch && (
         <>
           <div className="metrics">
@@ -283,9 +329,14 @@ export default function DispatchValidationPage() {
               icon={Boxes}
             />
             <Metric
-              label="BOX SCANS"
-              value={`${batch.total_scanned_pieces}/${batch.total_expected_pieces}`}
-              note={`${batch.missing_piece_count} missing piece(s)`}
+              label="BOX COMPLETENESS"
+              value={
+                <>
+                  <AnimatedNumber value={batch.total_scanned_pieces} />/
+                  <AnimatedNumber value={batch.total_expected_pieces} />
+                </>
+              }
+              note={`${batch.missing_piece_count} missing piece(s) · ${scanPct}% scanned`}
               icon={ScanBarcode}
               tone={batch.missing_piece_count > 0 ? 'amber' : 'teal'}
             />
@@ -308,8 +359,11 @@ export default function DispatchValidationPage() {
           </div>
 
           <section className="split">
-            <div className="panel">
-              <small>BARCODE SCANNER DOCK</small>
+            <div className="panel scanner-dock">
+              <div className="inspector-card-head">
+                <small>LASER BARCODE SCANNER DOCK</small>
+                <span className="mono-chip">{batch.status.toUpperCase()}</span>
+              </div>
               <form
                 className="inline-controls"
                 onSubmit={(e) => {
@@ -317,13 +371,16 @@ export default function DispatchValidationPage() {
                   if (barcode.trim()) scanMut.mutate(barcode)
                 }}
               >
-                <input
-                  className="input-grow"
-                  disabled={batch.status !== 'open'}
-                  value={barcode}
-                  onChange={(e) => setBarcode(e.target.value)}
-                  placeholder="Scan or enter child barcode (e.g. SLM-4471-B3)"
-                />
+                <div className="scanner-input-wrap" key={scanPulse}>
+                  <input
+                    className="input-grow scanner-input"
+                    disabled={batch.status !== 'open'}
+                    value={barcode}
+                    onChange={(e) => setBarcode(e.target.value)}
+                    placeholder="Scan child barcode (e.g. SLM-4471-B3) and press Enter…"
+                  />
+                  {scanPulse > 0 && <span className="scan-beam" />}
+                </div>
                 <button
                   type="submit"
                   className="btn primary"
@@ -332,9 +389,10 @@ export default function DispatchValidationPage() {
                   <ScanBarcode size={14} /> Scan
                 </button>
               </form>
+
               {batch.status === 'open' && (
                 <div className="quick-scans">
-                  <small>QUICK TEST SCANS:</small>
+                  <small>SIMULATE BARCODE EVENTS:</small>
                   <div className="pills">
                     {quickMissingBarcodes.map((code) => (
                       <button
@@ -372,8 +430,9 @@ export default function DispatchValidationPage() {
                   </div>
                 </div>
               )}
+
               {lastScan && (
-                <div className="scan-result">
+                <div className="scan-result" key={lastScan.scan_id}>
                   <span className={scanOutcomeClass(lastScan.scan_outcome)}>
                     {lastScan.scan_outcome.toUpperCase()}
                   </span>
@@ -384,18 +443,50 @@ export default function DispatchValidationPage() {
             </div>
 
             <div className="panel">
-              <small>DISPATCH CLOSURE VALIDATION</small>
+              <div className="inspector-card-head">
+                <small>CLOSURE INTEGRITY CHECKLIST</small>
+                <span className="mono">{scanPct}% COMPLETE</span>
+              </div>
+              <div className="bar">
+                <i
+                  style={{
+                    width: `${scanPct}%`,
+                    background: batch.can_close ? '#00b6a4' : '#e6b95e',
+                  }}
+                />
+              </div>
+              <div className="gate-checklist">
+                <div className={batch.shipment_count > 0 ? 'gate-chip ok' : 'gate-chip bad'}>
+                  1. Manifest ({batch.shipment_count})
+                </div>
+                <div className={batch.missing_piece_count === 0 ? 'gate-chip ok' : 'gate-chip bad'}>
+                  2. Missing ({batch.missing_piece_count})
+                </div>
+                <div className={batch.held_shipments.length === 0 ? 'gate-chip ok' : 'gate-chip bad'}>
+                  3. Held ({batch.held_shipments.length})
+                </div>
+                <div
+                  className={
+                    batch.unresolved_excess_count + batch.unresolved_foreign_count === 0
+                      ? 'gate-chip ok'
+                      : 'gate-chip bad'
+                  }
+                >
+                  4. Anomalies ({batch.unresolved_excess_count + batch.unresolved_foreign_count})
+                </div>
+              </div>
+
               {batch.blocking_issues.length > 0 && batch.status === 'open' ? (
-                <ul className="blockers">
+                <ul className="blockers mt-sm">
                   {batch.blocking_issues.map((issue) => (
                     <li key={issue}>{issue}</li>
                   ))}
                 </ul>
               ) : (
-                <p>
+                <p className="mt-sm">
                   {batch.status === 'closed'
-                    ? `Closed at ${batch.closed_at ?? '—'}`
-                    : 'All manifest pieces and anomalies are cleared for dispatch closure.'}
+                    ? `Batch closed at ${batch.closed_at ?? '—'}`
+                    : 'All integrity checks cleared for dispatch closure.'}
                 </p>
               )}
 
@@ -405,7 +496,7 @@ export default function DispatchValidationPage() {
                     <input
                       value={overrideReason}
                       onChange={(e) => setOverrideReason(e.target.value)}
-                      placeholder="Optional override reason for unresolved excess/foreign scans"
+                      placeholder="Optional supervisor override reason for unresolved excess/foreign scans"
                     />
                   )}
                   <div className="inline-controls">
@@ -431,62 +522,10 @@ export default function DispatchValidationPage() {
             </div>
           </section>
 
-          {inlinePrompt && (
-            <form
-              className="panel form-panel"
-              onSubmit={(e) => {
-                e.preventDefault()
-                inlineActionMut.mutate()
-              }}
-            >
-              <small>
-                {inlinePrompt.mode === 'hold'
-                  ? `HARD HOLD · ${inlinePrompt.masterAwb}`
-                  : `AUTHORIZED SPLIT DISPATCH · ${inlinePrompt.masterAwb}`}
-              </small>
-              <div className="inline-controls">
-                <input
-                  required
-                  className="input-grow"
-                  value={inlineReason}
-                  onChange={(e) => setInlineReason(e.target.value)}
-                  placeholder={
-                    inlinePrompt.mode === 'hold'
-                      ? 'Reason for Hard Hold (detaches shipment from batch)'
-                      : 'Supervisor override reason for Split Dispatch'
-                  }
-                />
-                {inlinePrompt.mode === 'hold' && (
-                  <input
-                    type="number"
-                    className="input-num"
-                    min={1}
-                    max={5}
-                    value={inlineHoldDays}
-                    onChange={(e) => setInlineHoldDays(Number(e.target.value))}
-                  />
-                )}
-                <button type="submit" className="btn primary" disabled={inlineActionMut.isPending}>
-                  Confirm
-                </button>
-                <button
-                  type="button"
-                  className="btn"
-                  onClick={() => {
-                    setInlinePrompt(null)
-                    setInlineReason('')
-                  }}
-                >
-                  Cancel
-                </button>
-              </div>
-            </form>
-          )}
-
           <section>
             <div className="sectionhead">
               <div>
-                <small className="eyebrow">MANIFESTED SHIPMENTS</small>
+                <small className="eyebrow">MANIFESTED LOADS</small>
                 <h2>Batch manifest ({batch.shipments.length})</h2>
               </div>
               {batch.status === 'open' && eligibleUnassigned.length > 0 && (
@@ -580,8 +619,8 @@ export default function DispatchValidationPage() {
                                   type="button"
                                   className="btn xs warn"
                                   onClick={() => {
-                                    setInlineReason('')
-                                    setInlinePrompt({
+                                    setModalReason('')
+                                    setModalPrompt({
                                       mode: 'hold',
                                       shipmentId: s.shipment_id,
                                       masterAwb: s.master_awb,
@@ -595,8 +634,8 @@ export default function DispatchValidationPage() {
                                     type="button"
                                     className="btn xs primary"
                                     onClick={() => {
-                                      setInlineReason('')
-                                      setInlinePrompt({
+                                      setModalReason('')
+                                      setModalPrompt({
                                         mode: 'split',
                                         shipmentId: s.shipment_id,
                                         masterAwb: s.master_awb,
@@ -630,128 +669,206 @@ export default function DispatchValidationPage() {
             </div>
           </section>
 
-          <section>
-            <div className="sectionhead">
-              <div>
-                <small className="eyebrow">SCAN LOG &amp; ANOMALY DETECTION</small>
-                <h2>Box scans ({batch.scans.length})</h2>
+          <section className="split">
+            <div>
+              <div className="sectionhead">
+                <div>
+                  <small className="eyebrow">SCAN LOG &amp; ANOMALIES</small>
+                  <h2>Box scans ({batch.scans.length})</h2>
+                </div>
               </div>
-            </div>
-            <div className="tablebox">
-              <table>
-                <thead>
-                  <tr>
-                    <th>SCAN TIME</th>
-                    <th>BARCODE</th>
-                    <th>OUTCOME</th>
-                    <th>NOTE</th>
-                    <th>RESOLUTION</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {batch.scans.length === 0 ? (
+              <div className="tablebox">
+                <table>
+                  <thead>
                     <tr>
-                      <td colSpan={5} className="empty">
-                        No box scans recorded in {batch.batch_id} yet.
-                      </td>
+                      <th>BARCODE</th>
+                      <th>OUTCOME</th>
+                      <th>NOTE</th>
+                      <th>RESOLUTION</th>
                     </tr>
-                  ) : (
-                    batch.scans.map((sc) => (
-                      <tr key={sc.scan_id}>
-                        <td className="mono">{sc.scan_time.replace('T', ' ')}</td>
-                        <td className="mono">{sc.barcode}</td>
-                        <td>
-                          <span className={scanOutcomeClass(sc.scan_outcome)}>
-                            {sc.scan_outcome.toUpperCase()}
-                          </span>
-                        </td>
-                        <td>{sc.anomaly_note ?? 'Matched expected piece'}</td>
-                        <td>
-                          {sc.scan_outcome === 'matched' ? (
-                            <small>Valid</small>
-                          ) : sc.resolved ? (
-                            <small>
-                              Resolved by {sc.resolved_by}: {sc.resolved_reason}
-                            </small>
-                          ) : batch.status === 'open' ? (
-                            <div className="inline-controls">
-                              <input
-                                className="input-sm"
-                                value={resolveNote[sc.scan_id] ?? ''}
-                                onChange={(e) =>
-                                  setResolveNote((prev) => ({
-                                    ...prev,
-                                    [sc.scan_id]: e.target.value,
-                                  }))
-                                }
-                                placeholder="Resolution note"
-                              />
-                              <button
-                                type="button"
-                                className="btn xs"
-                                onClick={() =>
-                                  resolveMut.mutate({
-                                    scanId: sc.scan_id,
-                                    reason: resolveNote[sc.scan_id] || 'Verified at loading bay',
-                                  })
-                                }
-                              >
-                                Resolve
-                              </button>
-                            </div>
-                          ) : (
-                            <small>Unresolved</small>
-                          )}
+                  </thead>
+                  <tbody>
+                    {batch.scans.length === 0 ? (
+                      <tr>
+                        <td colSpan={4} className="empty">
+                          No box scans recorded in {batch.batch_id} yet.
                         </td>
                       </tr>
-                    ))
-                  )}
-                </tbody>
-              </table>
+                    ) : (
+                      batch.scans.map((sc) => (
+                        <tr key={sc.scan_id}>
+                          <td>
+                            <span className="mono">{sc.barcode}</span>
+                            <small>{sc.scan_time.replace('T', ' ')}</small>
+                          </td>
+                          <td>
+                            <span className={scanOutcomeClass(sc.scan_outcome)}>
+                              {sc.scan_outcome.toUpperCase()}
+                            </span>
+                          </td>
+                          <td>{sc.anomaly_note ?? 'Matched expected piece'}</td>
+                          <td>
+                            {sc.scan_outcome === 'matched' ? (
+                              <small>Valid</small>
+                            ) : sc.resolved ? (
+                              <small>
+                                {sc.resolved_by}: {sc.resolved_reason}
+                              </small>
+                            ) : batch.status === 'open' ? (
+                              <div className="inline-controls">
+                                <input
+                                  className="input-sm"
+                                  value={resolveNote[sc.scan_id] ?? ''}
+                                  onChange={(e) =>
+                                    setResolveNote((prev) => ({
+                                      ...prev,
+                                      [sc.scan_id]: e.target.value,
+                                    }))
+                                  }
+                                  placeholder="Note"
+                                />
+                                <button
+                                  type="button"
+                                  className="btn xs"
+                                  onClick={() =>
+                                    resolveMut.mutate({
+                                      scanId: sc.scan_id,
+                                      reason: resolveNote[sc.scan_id] || 'Verified at loading bay',
+                                    })
+                                  }
+                                >
+                                  Resolve
+                                </button>
+                              </div>
+                            ) : (
+                              <small>Unresolved</small>
+                            )}
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
             </div>
-          </section>
 
-          <section>
-            <div className="sectionhead">
-              <div>
-                <small className="eyebrow">BATCH AUDIT TRAIL</small>
-                <h2>Recent batch events</h2>
+            <div>
+              <div className="sectionhead">
+                <div>
+                  <small className="eyebrow">OPS_STREAM · LIVE LOG</small>
+                  <h2>Batch audit trail</h2>
+                </div>
               </div>
-            </div>
-            <div className="tablebox">
-              <table>
-                <thead>
-                  <tr>
-                    <th>TIMESTAMP</th>
-                    <th>ACTION</th>
-                    <th>ACTOR</th>
-                    <th>REASON</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {(batchAuditQ.data ?? []).length === 0 ? (
-                    <tr>
-                      <td colSpan={4} className="empty">
-                        No supervisor audit events recorded for {batch.batch_id} yet.
-                      </td>
-                    </tr>
-                  ) : (
-                    (batchAuditQ.data ?? []).map((log) => (
-                      <tr key={log.audit_id}>
-                        <td className="mono">{log.timestamp.replace('T', ' ')}</td>
-                        <td>
-                          <span className="state">{log.supervisor_action}</span>
-                        </td>
-                        <td>{log.actor}</td>
-                        <td>{log.override_reason ?? '—'}</td>
-                      </tr>
-                    ))
-                  )}
-                </tbody>
-              </table>
+              <div className="panel audit-stream-panel">
+                {(batchAuditQ.data ?? []).length === 0 ? (
+                  <div className="empty">
+                    No supervisor audit events recorded for {batch.batch_id} yet.
+                  </div>
+                ) : (
+                  <div className="audit-mini-list">
+                    {(batchAuditQ.data ?? []).map((log) => (
+                      <div key={log.audit_id} className="audit-mini-item">
+                        <div>
+                          <b>{log.supervisor_action}</b>
+                          <small>
+                            {log.actor} · {log.timestamp.replace('T', ' ')}
+                          </small>
+                        </div>
+                        {log.override_reason && <p>{log.override_reason}</p>}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
             </div>
           </section>
         </>
+      )}
+
+      {modalPrompt && (
+        <div
+          className="cmd-backdrop"
+          onClick={() => setModalPrompt(null)}
+          role="dialog"
+          aria-modal="true"
+        >
+          <form
+            className="cmd-modal modal-card"
+            onClick={(e) => e.stopPropagation()}
+            onSubmit={(e) => {
+              e.preventDefault()
+              modalActionMut.mutate()
+            }}
+          >
+            <div className="inspector-head">
+              <div>
+                <small className="eyebrow">SUPERVISOR AUTHORIZATION</small>
+                <h3>
+                  {modalPrompt.mode === 'hold'
+                    ? `Hard Hold · ${modalPrompt.masterAwb}`
+                    : `Authorized Split Dispatch · ${modalPrompt.masterAwb}`}
+                </h3>
+              </div>
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={() => setModalPrompt(null)}
+                aria-label="Close modal"
+              >
+                <X size={14} />
+              </button>
+            </div>
+            <div className="stack mt-sm">
+              <label className="stack-label">
+                <span>Supervisor Actor</span>
+                <input value={actor} onChange={(e) => setActor(e.target.value)} required />
+              </label>
+              <label className="stack-label">
+                <span>
+                  {modalPrompt.mode === 'hold'
+                    ? 'Hold Reason (detaches load from open batch)'
+                    : 'Override Reason (logged to immutable audit trail)'}
+                </span>
+                <input
+                  autoFocus
+                  required
+                  minLength={3}
+                  value={modalReason}
+                  onChange={(e) => setModalReason(e.target.value)}
+                  placeholder="Enter operational justification…"
+                />
+              </label>
+              {modalPrompt.mode === 'hold' && (
+                <label className="stack-label">
+                  <span>Hold Duration (1–5 days)</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={5}
+                    value={modalHoldDays}
+                    onChange={(e) => setModalHoldDays(Number(e.target.value))}
+                  />
+                </label>
+              )}
+              <div className="form-actions">
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => setModalPrompt(null)}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className={modalPrompt.mode === 'hold' ? 'btn warn' : 'btn primary'}
+                  disabled={modalActionMut.isPending}
+                >
+                  {modalActionMut.isPending ? 'Saving…' : 'Confirm & Record Audit'}
+                </button>
+              </div>
+            </div>
+          </form>
+        </div>
       )}
     </div>
   )

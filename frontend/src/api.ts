@@ -4,6 +4,7 @@ import type {
   BatchSummary,
   BoxScan,
   CustomerOption,
+  DelhiveryImportResult,
   Shipment,
   ShipmentDetail,
   ShipmentPiece,
@@ -208,4 +209,32 @@ export const getAuditLogs = (params?: {
   if (params?.batch_id) qs.set('batch_id', params.batch_id)
   if (params?.supervisor_action) qs.set('supervisor_action', params.supervisor_action)
   return request<AuditLog[]>(`/audit-logs?${qs.toString()}`)
+}
+
+export const importDelhiveryCsv = (payload: {
+  csv_text: string
+  filename: string
+  actor: string
+  auto_assign_batches: boolean
+}) =>
+  request<DelhiveryImportResult>('/integrations/delhivery/import', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+
+export function getDelhiveryExportUrl(params?: {
+  batch_id?: string
+  state?: string
+  include_history?: boolean
+  template_only?: boolean
+}): string {
+  const qs = new URLSearchParams()
+  if (params?.batch_id) qs.set('batch_id', params.batch_id)
+  if (params?.state) qs.set('state', params.state)
+  if (params?.include_history !== undefined) {
+    qs.set('include_history', String(params.include_history))
+  }
+  if (params?.template_only) qs.set('template_only', 'true')
+  const qStr = qs.toString()
+  return `${API}/integrations/delhivery/export${qStr ? `?${qStr}` : ''}`
 }

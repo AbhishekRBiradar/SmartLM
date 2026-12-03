@@ -39,6 +39,23 @@ export type Shipment = {
   hold_reason: string | null
   split_authorized: boolean
   split_dispatched_boxes: number | null
+  city: string
+  region: string
+  dispatch_center: string
+  in_center: string
+  parent_dispatch_center: string
+  scan_location: string
+  nsl_current_code: string
+  nsl_codes: string
+  current_status: string
+  status_type: string
+  remarks: string
+  mot_of_transport: string
+  billing_mode: string
+  dws_weight_g: number
+  dimensions_cm: string
+  package_contents: string
+  attempt_count: number
 }
 
 export type Summary = {
@@ -172,4 +189,16 @@ export type AuditLog = {
   to_state: string | null
   details: Record<string, unknown> | null
   timestamp: string
+}
+
+export type DelhiveryImportResult = {
+  filename: string
+  rows_processed: number
+  created_shipments: number
+  updated_shipments: number
+  pieces_linked: number
+  mps_shipments: number
+  missing_piece_placeholders: number
+  warnings: string[]
+  master_awbs: string[]
 }

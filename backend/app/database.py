@@ -14,6 +14,11 @@ _SQLITE_MIGRATIONS: dict[str, list[tuple[str, str]]] = {
         ("split_reason", "TEXT"),
         ("split_authorized_by", "VARCHAR(120)"),
         ("split_dispatched_boxes", "INTEGER"),
+        ("external_source", "VARCHAR(32)"),
+        ("external_payload", "JSON"),
+    ],
+    "shipment_pieces": [
+        ("external_payload", "JSON"),
     ],
     "box_scans": [
         ("scan_outcome", "VARCHAR(24) DEFAULT 'matched'"),

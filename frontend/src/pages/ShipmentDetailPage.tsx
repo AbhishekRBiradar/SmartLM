@@ -1,15 +1,7 @@
 import { useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import {
-  Boxes,
-  Lock,
-  Plus,
-  ShieldAlert,
-  Split,
-  Trash2,
-  Unlock,
-} from 'lucide-react'
+import { Boxes, Lock, Plus, ShieldAlert, Split, Trash2, Unlock } from 'lucide-react'
 import {
   addShipmentPiece,
   getAuditLogs,
@@ -21,11 +13,13 @@ import {
   transitionShipmentState,
   updateExpectedBoxes,
 } from '../api'
-import { stateBadgeClass } from './Dashboard'
+import { stateBadgeClass } from '../components/ShipmentInspector'
+import { useToast } from '../components/ToastContext'
 
 export default function ShipmentDetailPage() {
   const { id = '' } = useParams()
   const qc = useQueryClient()
+  const { pushToast } = useToast()
 
   const [actor, setActor] = useState('supervisor.ops')
   const [customChildAwb, setCustomChildAwb] = useState('')
@@ -36,8 +30,6 @@ export default function ShipmentDetailPage() {
   const [releaseReason, setReleaseReason] = useState('')
   const [releaseState, setReleaseState] = useState('AT_HUB')
   const [splitReason, setSplitReason] = useState('')
-  const [actionError, setActionError] = useState<string | null>(null)
-  const [actionInfo, setActionInfo] = useState<string | null>(null)
 
   const q = useQuery({ queryKey: ['shipment', id], queryFn: () => getShipment(id) })
   const auditQ = useQuery({
@@ -51,18 +43,8 @@ export default function ShipmentDetailPage() {
     qc.invalidateQueries({ queryKey: ['auditLogs'] })
     qc.invalidateQueries({ queryKey: ['shipments'] })
     qc.invalidateQueries({ queryKey: ['batches'] })
+    qc.invalidateQueries({ queryKey: ['batchDetail'] })
     qc.invalidateQueries({ queryKey: ['summary'] })
-  }
-
-  const onSuccessMsg = (msg: string) => {
-    setActionError(null)
-    setActionInfo(msg)
-    refreshAll()
-  }
-
-  const onErr = (err: Error) => {
-    setActionInfo(null)
-    setActionError(err.message)
   }
 
   const addPieceMut = useMutation({
@@ -70,24 +52,32 @@ export default function ShipmentDetailPage() {
       addShipmentPiece(id, { child_awb: customChildAwb.trim() || undefined, actor }),
     onSuccess: (p) => {
       setCustomChildAwb('')
-      onSuccessMsg(`Added child piece ${p.child_awb}.`)
+      refreshAll()
+      pushToast({ tone: 'success', title: `Added piece ${p.child_awb}` })
     },
-    onError: onErr,
+    onError: (err: Error) =>
+      pushToast({ tone: 'error', title: 'Add piece failed', detail: err.message }),
   })
 
   const syncBoxesMut = useMutation({
     mutationFn: (count: number) => updateExpectedBoxes(id, { expected_box_count: count, actor }),
     onSuccess: (pieces) => {
       setBoxCountInput(null)
-      onSuccessMsg(`Updated expected box count to ${pieces.length}.`)
+      refreshAll()
+      pushToast({ tone: 'info', title: `Synced expected boxes to ${pieces.length}` })
     },
-    onError: onErr,
+    onError: (err: Error) =>
+      pushToast({ tone: 'error', title: 'Sync failed', detail: err.message }),
   })
 
   const removePieceMut = useMutation({
     mutationFn: (pieceId: string) => removeShipmentPiece(id, pieceId, actor),
-    onSuccess: () => onSuccessMsg('Removed unscanned child piece.'),
-    onError: onErr,
+    onSuccess: () => {
+      refreshAll()
+      pushToast({ tone: 'info', title: 'Removed unscanned child piece' })
+    },
+    onError: (err: Error) =>
+      pushToast({ tone: 'error', title: 'Remove piece blocked', detail: err.message }),
   })
 
   const transitionMut = useMutation({
@@ -99,18 +89,30 @@ export default function ShipmentDetailPage() {
       }),
     onSuccess: (updated) => {
       setTransitionReason('')
-      onSuccessMsg(`Transitioned state to ${updated.lifecycle_state}.`)
+      refreshAll()
+      pushToast({
+        tone: 'info',
+        title: `State → ${updated.lifecycle_state}`,
+        detail: `${updated.master_awb} updated cleanly`,
+      })
     },
-    onError: onErr,
+    onError: (err: Error) =>
+      pushToast({ tone: 'error', title: 'Transition blocked', detail: err.message }),
   })
 
   const holdMut = useMutation({
     mutationFn: () => hardHoldShipment(id, { actor, reason: holdReason, hold_days: holdDays }),
     onSuccess: (updated) => {
       setHoldReason('')
-      onSuccessMsg(`Placed ${updated.master_awb} on Hard Hold until ${updated.hold_until}.`)
+      refreshAll()
+      pushToast({
+        tone: 'warn',
+        title: `Hard Hold · ${updated.master_awb}`,
+        detail: `Held until ${updated.hold_until}`,
+      })
     },
-    onError: onErr,
+    onError: (err: Error) =>
+      pushToast({ tone: 'error', title: 'Hard Hold failed', detail: err.message }),
   })
 
   const releaseMut = useMutation({
@@ -118,24 +120,35 @@ export default function ShipmentDetailPage() {
       releaseHoldShipment(id, { actor, reason: releaseReason, target_state: releaseState }),
     onSuccess: (updated) => {
       setReleaseReason('')
-      onSuccessMsg(`Released Hard Hold -> ${updated.lifecycle_state}.`)
+      refreshAll()
+      pushToast({
+        tone: 'success',
+        title: `Hold released → ${updated.lifecycle_state}`,
+      })
     },
-    onError: onErr,
+    onError: (err: Error) =>
+      pushToast({ tone: 'error', title: 'Release failed', detail: err.message }),
   })
 
   const splitMut = useMutation({
     mutationFn: () => splitDispatchShipment(id, { actor, override_reason: splitReason }),
     onSuccess: (updated) => {
       setSplitReason('')
-      onSuccessMsg(
-        `Authorized Split Dispatch (${updated.pieces_scanned}/${updated.pieces_expected} boxes) -> ${updated.lifecycle_state}.`
-      )
+      refreshAll()
+      pushToast({
+        tone: 'success',
+        title: 'Authorized Split Dispatch',
+        detail: `${updated.pieces_scanned}/${updated.pieces_expected} boxes cleared → ${updated.lifecycle_state}`,
+      })
     },
-    onError: onErr,
+    onError: (err: Error) =>
+      pushToast({ tone: 'error', title: 'Split dispatch denied', detail: err.message }),
   })
 
   const s = q.data
-  const isTerminal = s ? ['DISPATCHED', 'SPLIT_DISPATCHED', 'DELIVERED'].includes(s.lifecycle_state) : false
+  const isTerminal = s
+    ? ['DISPATCHED', 'SPLIT_DISPATCHED', 'DELIVERED'].includes(s.lifecycle_state)
+    : false
   const canSplit = Boolean(
     s &&
       !isTerminal &&
@@ -149,13 +162,11 @@ export default function ShipmentDetailPage() {
   return (
     <div className="page">
       <Link to="/shipments" className="back">
-        ← Back to shipments
+        ← Back to freight queue
       </Link>
 
       {q.isLoading && <div className="empty">Loading shipment…</div>}
       {q.error && <div className="error">Shipment could not be loaded.</div>}
-      {actionError && <div className="error">{actionError}</div>}
-      {actionInfo && <div className="notice">{actionInfo}</div>}
 
       {s && (
         <>
@@ -184,17 +195,28 @@ export default function ShipmentDetailPage() {
 
           <div className="details">
             <div className="panel">
-              <small>SHIPMENT OVERVIEW</small>
+              <small>SHIPMENT &amp; DELHIVERY OPS TELEMETRY</small>
               {[
-                ['Promised date', s.promised_date],
-                ['Hub arrival', s.hub_arrival_date],
-                ['SLA deadline', s.sla_deadline],
-                ['Hub age', `${s.hub_age_days} days`],
-                ['Early arrival', s.days_early ? `${s.days_early} days` : 'No'],
-                ['Payment', s.payment_mode.toUpperCase()],
+                ['Order #', s.order_id],
+                ['Promised / Expected date', s.promised_date],
+                ['Incoming date', s.hub_arrival_date],
+                ['Internal Promise / SLA', s.sla_deadline],
+                ['City / Region / PIN', `${s.city} · ${s.region} · ${s.pincode}`],
+                ['Dispatch Center', s.dispatch_center],
+                ['In Center / Parent Hub', `${s.in_center} / ${s.parent_dispatch_center}`],
+                ['Current Status / Type', `${s.current_status} (${s.status_type})`],
+                ['NSL Current Code', s.nsl_current_code],
+                ['NSL Scan Trail', s.nsl_codes],
+                ['Remarks', s.remarks],
+                ['Payment / Amount', `${s.payment_mode === 'cod' ? 'COD' : 'Pre-paid'} · ₹${s.order_value}${s.cod_amount > 0 ? ` (COD ₹${s.cod_amount})` : ''}`],
                 ['Dispatch batch', s.dispatch_batch_id ?? 'Unassigned'],
-                ['Hold status', s.hold_until ? `Until ${s.hold_until} (${s.hold_reason ?? 'Held'})` : 'None'],
-                ['Size / weight', `${s.shipment_size} · ${s.weight_kg} kg`],
+                [
+                  'Hold status',
+                  s.hold_until ? `Until ${s.hold_until} (${s.hold_reason ?? 'Held'})` : 'None',
+                ],
+                ['DWS Weight / Dimensions', `${s.dws_weight_g} g (${s.weight_kg} kg) · ${s.dimensions_cm}`],
+                ['MoT / Billing Mode', `${s.mot_of_transport} / ${s.billing_mode}`],
+                ['Package Contents', s.package_contents],
               ].map(([k, v]) => (
                 <p className="detailrow" key={k}>
                   <span>{k}</span>
@@ -218,7 +240,10 @@ export default function ShipmentDetailPage() {
                 ['Historical attempts', String(s.attempts.length)],
                 ['Expected pieces', String(s.pieces_expected)],
                 ['Scanned pieces', String(s.pieces_scanned)],
-                ['Split authorized', s.split_authorized ? `Yes (${s.split_authorized_by ?? 'supervisor'})` : 'No'],
+                [
+                  'Split authorized',
+                  s.split_authorized ? `Yes (${s.split_authorized_by ?? 'supervisor'})` : 'No',
+                ],
               ].map(([k, v]) => (
                 <p className="detailrow" key={k}>
                   <span>{k}</span>
@@ -239,7 +264,7 @@ export default function ShipmentDetailPage() {
               {!isTerminal && (
                 <div className="inline-controls">
                   <input
-                    className="input-sm"
+                    className="input-sm input-num"
                     type="number"
                     min={1}
                     max={50}
@@ -423,7 +448,8 @@ export default function ShipmentDetailPage() {
 
               {!canSplit && !isTerminal && s.lifecycle_state !== 'HELD' && (
                 <p className="muted-note">
-                  <ShieldAlert size={13} /> Split dispatch becomes available when a multi-piece shipment has partial scans (1 to {Math.max(1, s.pieces_expected - 1)} boxes).
+                  <ShieldAlert size={13} /> Split dispatch activates when a multi-piece load has partial scans (1 to{' '}
+                  {Math.max(1, s.pieces_expected - 1)} boxes).
                 </p>
               )}
             </div>

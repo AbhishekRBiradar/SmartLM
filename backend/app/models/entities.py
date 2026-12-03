@@ -45,6 +45,8 @@ class Shipment(Base):
     split_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     split_authorized_by: Mapped[str | None] = mapped_column(String(120), nullable=True)
     split_dispatched_boxes: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    external_source: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    external_payload: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     dispatch_batch_id: Mapped[str | None] = mapped_column(ForeignKey("dispatch_batches.batch_id"), nullable=True, index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), onupdate=func.now())
@@ -59,6 +61,7 @@ class ShipmentPiece(Base):
     child_awb: Mapped[str] = mapped_column(String(50), unique=True, nullable=False)
     piece_number: Mapped[int] = mapped_column(Integer, nullable=False)
     scan_status: Mapped[str] = mapped_column(String(12), default="unscanned")
+    external_payload: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     shipment: Mapped["Shipment"] = relationship(back_populates="pieces")
     __table_args__ = (UniqueConstraint("shipment_id", "piece_number"),)
 

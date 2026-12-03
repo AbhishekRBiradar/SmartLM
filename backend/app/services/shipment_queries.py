@@ -5,8 +5,9 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 from app.clock import get_today
 from app.config import settings
-from app.models import Customer, Shipment, ShipmentPiece
+from app.models import Customer, DeliveryAttempt, Shipment, ShipmentPiece
 from app.services.audit import record_audit
+from app.services.ops_metadata import build_ops_metadata
 from app.services.state_machine import DISPATCHED_STATES, count_scanned_pieces
 
 
@@ -26,6 +27,19 @@ def get_scanned_counts_map(db: Session, shipment_ids: list[str]) -> dict[str, in
     return {shipment_id: int(count) for shipment_id, count in rows}
 
 
+def get_attempt_counts_map(db: Session, shipment_ids: list[str]) -> dict[str, int]:
+    """Fetch delivery attempt counts for multiple shipments in one SQL query."""
+    if not shipment_ids:
+        return {}
+    rows = (
+        db.query(DeliveryAttempt.shipment_id, func.count(DeliveryAttempt.attempt_id))
+        .filter(DeliveryAttempt.shipment_id.in_(shipment_ids))
+        .group_by(DeliveryAttempt.shipment_id)
+        .all()
+    )
+    return {shipment_id: int(count) for shipment_id, count in rows}
+
+
 def shipment_metrics(db: Session, shipment: Shipment, scanned_map: dict[str, int] | None = None) -> tuple[int, int, int]:
     """Compute scanned piece count, hub age days, and early arrival days."""
     if scanned_map is not None:
@@ -37,9 +51,16 @@ def shipment_metrics(db: Session, shipment: Shipment, scanned_map: dict[str, int
     return int(scanned), age, early
 
 
-def shipment_to_list_item(db: Session, s: Shipment, scanned_map: dict[str, int] | None = None) -> dict:
+def shipment_to_list_item(
+    db: Session,
+    s: Shipment,
+    scanned_map: dict[str, int] | None = None,
+    attempt_map: dict[str, int] | None = None,
+) -> dict:
     """Serialize a Shipment ORM object into the list/summary response dictionary."""
     scanned, age, early = shipment_metrics(db, s, scanned_map=scanned_map)
+    att_count = attempt_map.get(s.shipment_id, 0) if attempt_map is not None else None
+    ops = build_ops_metadata(s, attempt_count=att_count)
     return {
         "shipment_id": s.shipment_id,
         "master_awb": s.master_awb,
@@ -66,6 +87,23 @@ def shipment_to_list_item(db: Session, s: Shipment, scanned_map: dict[str, int] 
         "hold_reason": s.hold_reason,
         "split_authorized": bool(s.split_authorized),
         "split_dispatched_boxes": s.split_dispatched_boxes,
+        "city": ops["city"],
+        "region": ops["region"],
+        "dispatch_center": ops["dispatch_center"],
+        "in_center": ops["in_center"],
+        "parent_dispatch_center": ops["parent_dispatch_center"],
+        "scan_location": ops["scan_location"],
+        "nsl_current_code": ops["nsl_current_code"],
+        "nsl_codes": ops["nsl_codes"],
+        "current_status": ops["current_status"],
+        "status_type": ops["status_type"],
+        "remarks": ops["remarks"],
+        "mot_of_transport": ops["mot_of_transport"],
+        "billing_mode": ops["billing_mode"],
+        "dws_weight_g": ops["dws_weight_g"],
+        "dimensions_cm": ops["dimensions_cm"],
+        "package_contents": ops["package_contents"],
+        "attempt_count": ops["attempt_count"],
     }
 
 

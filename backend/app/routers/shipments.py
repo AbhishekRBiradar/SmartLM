@@ -25,6 +25,7 @@ from app.services.dispatch import (
 from app.services.shipment_queries import (
     add_child_piece,
     create_shipment_with_pieces,
+    get_attempt_counts_map,
     get_scanned_counts_map,
     remove_child_piece,
     shipment_to_list_item,
@@ -95,8 +96,10 @@ def list_shipments(
         )
 
     rows = q.order_by(Shipment.promised_date.asc(), Shipment.shipment_id.asc()).offset(offset).limit(limit).all()
-    scanned_map = get_scanned_counts_map(db, [s.shipment_id for s in rows])
-    return [shipment_to_list_item(db, s, scanned_map=scanned_map) for s in rows]
+    shipment_ids = [s.shipment_id for s in rows]
+    scanned_map = get_scanned_counts_map(db, shipment_ids)
+    attempt_map = get_attempt_counts_map(db, shipment_ids)
+    return [shipment_to_list_item(db, s, scanned_map=scanned_map, attempt_map=attempt_map) for s in rows]
 
 
 @router.post("/shipments", response_model=ShipmentDetail, status_code=201)

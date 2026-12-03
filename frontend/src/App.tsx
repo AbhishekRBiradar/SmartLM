@@ -1,4 +1,6 @@
-import { NavLink, Route, Routes } from 'react-router-dom'
+import { useEffect, useState } from 'react'
+import { NavLink, Route, Routes, useLocation } from 'react-router-dom'
+import { useQuery } from '@tanstack/react-query'
 import {
   Activity,
   Boxes,
@@ -6,8 +8,12 @@ import {
   Command,
   LayoutDashboard,
   Package,
+  Search,
   ShieldCheck,
 } from 'lucide-react'
+import { getSummary } from './api'
+import { CommandPalette } from './components/CommandPalette'
+import { ToastProvider } from './components/ToastContext'
 import Dashboard from './pages/Dashboard'
 import ShipmentsPage from './pages/ShipmentsPage'
 import ShipmentDetailPage from './pages/ShipmentDetailPage'
@@ -15,6 +21,32 @@ import DispatchValidationPage from './pages/DispatchValidationPage'
 import AuditLogPage from './pages/AuditLogPage'
 
 function Shell({ children }: { children: React.ReactNode }) {
+  const location = useLocation()
+  const [paletteOpen, setPaletteOpen] = useState(false)
+  const summaryQ = useQuery({ queryKey: ['summary'], queryFn: getSummary })
+  const summary = summaryQ.data
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault()
+        setPaletteOpen((prev) => !prev)
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [])
+
+  const routeLabel = location.pathname.startsWith('/dispatch')
+    ? 'DISPATCH_VALIDATION'
+    : location.pathname.startsWith('/shipments/')
+      ? 'LOAD_PROFILE'
+      : location.pathname.startsWith('/shipments')
+        ? 'FREIGHT_QUEUE'
+        : location.pathname.startsWith('/audit')
+          ? 'AUDIT_STREAM'
+          : 'OPERATIONS_COMMAND'
+
   return (
     <div className="shell">
       <aside className="sidebar">
@@ -26,55 +58,115 @@ function Shell({ children }: { children: React.ReactNode }) {
             <b>
               SMARTLM<span>AI</span>
             </b>
-            <small>LOGISTICS INTELLIGENCE</small>
+            <small>FREIGHT_COMMAND · v2</small>
           </div>
         </div>
-        <label>WORKSPACE</label>
+
+        <label>OPS_NAV</label>
         <NavLink className={({ isActive }) => (isActive ? 'nav active' : 'nav')} to="/" end>
-          <LayoutDashboard size={16} /> Operations command
+          <LayoutDashboard size={15} />
+          <span>Operations command</span>
+          {summary && <i className="nav-badge">{summary.total_at_hub}</i>}
         </NavLink>
         <NavLink className={({ isActive }) => (isActive ? 'nav active' : 'nav')} to="/shipments">
-          <Package size={16} /> Shipments
+          <Package size={15} />
+          <span>Freight queue</span>
+          {summary && summary.dispatch_blocked > 0 && (
+            <i className="nav-badge warn">{summary.dispatch_blocked}</i>
+          )}
         </NavLink>
         <NavLink className={({ isActive }) => (isActive ? 'nav active' : 'nav')} to="/dispatch">
-          <Boxes size={16} /> Dispatch validation
+          <Boxes size={15} />
+          <span>Dispatch validation</span>
+          {summary && <i className="nav-badge accent">{summary.open_batches}</i>}
         </NavLink>
         <NavLink className={({ isActive }) => (isActive ? 'nav active' : 'nav')} to="/audit">
-          <ShieldCheck size={16} /> Supervisor audit
+          <ShieldCheck size={15} />
+          <span>Supervisor audit</span>
         </NavLink>
+
+        <label className="nav-section-gap">TELEMETRY_LAB</label>
         <div className="nav muted">
-          <Activity size={16} /> Analytics <i>PHASE 3+</i>
+          <Activity size={15} />
+          <span>Analytics &amp; ML</span>
+          <i>PHASE 3+</i>
         </div>
+
+        <button
+          type="button"
+          className="cmd-trigger-side"
+          onClick={() => setPaletteOpen(true)}
+        >
+          <Search size={13} />
+          <span>Quick command</span>
+          <kbd>Ctrl K</kbd>
+        </button>
+
         <div className="sidefoot">
-          <span /> Synthetic demo environment
-          <small>PHASE 2 · OPERATIONAL INTEGRITY</small>
+          <span className="pulse-dot" /> Synthetic demo live
+          <small>PHASE 2 · INTEGRITY ACTIVE</small>
         </div>
       </aside>
+
       <main>
         <header className="top">
-          <span>
-            SMARTLM <ChevronRight size={13} /> OPERATIONAL INTEGRITY
+          <span className="top-crumb">
+            SMARTLM <ChevronRight size={13} /> <b>{routeLabel}</b>
           </span>
-          <b>
-            <i /> DEMO ENVIRONMENT
-          </b>
+          <div className="top-right">
+            <button
+              type="button"
+              className="cmd-trigger"
+              onClick={() => setPaletteOpen(true)}
+            >
+              <Search size={13} />
+              <span>Jump to AWB or batch…</span>
+              <kbd>Ctrl K</kbd>
+            </button>
+            <div className="top-live">
+              <i className="pulse-dot" />
+              <span>{summary?.business_date ?? '2025-08-09'} · HUB-BLR-01</span>
+            </div>
+          </div>
         </header>
-        {children}
+
+        <nav className="mobile-nav" aria-label="Mobile workspace navigation">
+          <NavLink className={({ isActive }) => (isActive ? 'pill active' : 'pill')} to="/" end>
+            Command
+          </NavLink>
+          <NavLink className={({ isActive }) => (isActive ? 'pill active' : 'pill')} to="/shipments">
+            Queue
+          </NavLink>
+          <NavLink className={({ isActive }) => (isActive ? 'pill active' : 'pill')} to="/dispatch">
+            Dispatch
+          </NavLink>
+          <NavLink className={({ isActive }) => (isActive ? 'pill active' : 'pill')} to="/audit">
+            Audit
+          </NavLink>
+        </nav>
+
+        <div className="route-stage" key={location.pathname}>
+          {children}
+        </div>
       </main>
+
+      <CommandPalette open={paletteOpen} onClose={() => setPaletteOpen(false)} />
     </div>
   )
 }
 
 export default function App() {
   return (
-    <Shell>
-      <Routes>
-        <Route path="/" element={<Dashboard />} />
-        <Route path="/shipments" element={<ShipmentsPage />} />
-        <Route path="/shipments/:id" element={<ShipmentDetailPage />} />
-        <Route path="/dispatch" element={<DispatchValidationPage />} />
-        <Route path="/audit" element={<AuditLogPage />} />
-      </Routes>
-    </Shell>
+    <ToastProvider>
+      <Shell>
+        <Routes>
+          <Route path="/" element={<Dashboard />} />
+          <Route path="/shipments" element={<ShipmentsPage />} />
+          <Route path="/shipments/:id" element={<ShipmentDetailPage />} />
+          <Route path="/dispatch" element={<DispatchValidationPage />} />
+          <Route path="/audit" element={<AuditLogPage />} />
+        </Routes>
+      </Shell>
+    </ToastProvider>
   )
 }

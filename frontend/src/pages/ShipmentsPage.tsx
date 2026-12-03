@@ -1,7 +1,7 @@
-import { useState } from 'react'
+import { useMemo, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { ArrowUpRight, Boxes, Plus, Search, X } from 'lucide-react'
+import { ArrowUpRight, Boxes, FileSpreadsheet, Plus, Search, X } from 'lucide-react'
 import {
   assignBatchShipments,
   createShipment,
@@ -10,8 +10,10 @@ import {
   getShipments,
   getSummary,
 } from '../api'
+import { DelhiveryCsvModal } from '../components/DelhiveryCsvModal'
+import { ShipmentInspector, stateBadgeClass } from '../components/ShipmentInspector'
+import { useToast } from '../components/ToastContext'
 import type { Shipment } from '../types'
-import { stateBadgeClass } from './Dashboard'
 
 const STATE_FILTERS = [
   { label: 'Active hub', value: '' },
@@ -21,17 +23,18 @@ const STATE_FILTERS = [
   { label: 'HELD', value: 'HELD' },
   { label: 'DISPATCHED', value: 'DISPATCHED' },
   { label: 'SPLIT', value: 'SPLIT_DISPATCHED' },
-  { label: 'ALL (incl. history)', value: '__ALL__' },
+  { label: 'ALL', value: '__ALL__' },
 ]
 
 export default function ShipmentsPage() {
   const qc = useQueryClient()
+  const { pushToast } = useToast()
   const [search, setSearch] = useState('')
   const [stateFilter, setStateFilter] = useState('')
   const [paymentMode, setPaymentMode] = useState('')
   const [showCreate, setShowCreate] = useState(false)
-  const [actionError, setActionError] = useState<string | null>(null)
-  const [actionInfo, setActionInfo] = useState<string | null>(null)
+  const [showCsvModal, setShowCsvModal] = useState(false)
+  const [selectedId, setSelectedId] = useState<string | null>(null)
 
   const [awb, setAwb] = useState('')
   const [orderId, setOrderId] = useState('')
@@ -41,12 +44,12 @@ export default function ShipmentsPage() {
   const [codAmount, setCodAmount] = useState(0)
   const [boxCount, setBoxCount] = useState(2)
   const [actor, setActor] = useState('supervisor.ops')
+  const [targetBatch, setTargetBatch] = useState('')
 
   const summary = useQuery({ queryKey: ['summary'], queryFn: getSummary })
   const customers = useQuery({ queryKey: ['customers'], queryFn: getCustomers })
   const batches = useQuery({ queryKey: ['batches'], queryFn: getBatches })
   const openBatches = (batches.data ?? []).filter((b) => b.status === 'open')
-  const [targetBatch, setTargetBatch] = useState('')
 
   const shipments = useQuery({
     queryKey: ['shipments', 'manage', search, stateFilter, paymentMode],
@@ -63,17 +66,20 @@ export default function ShipmentsPage() {
   const createMut = useMutation({
     mutationFn: createShipment,
     onSuccess: (created) => {
-      setActionError(null)
-      setActionInfo(`Created Master AWB ${created.master_awb} with ${created.expected_box_count} child piece(s).`)
       setShowCreate(false)
       setAwb('')
       setOrderId('')
+      setSelectedId(created.shipment_id)
       qc.invalidateQueries({ queryKey: ['shipments'] })
       qc.invalidateQueries({ queryKey: ['summary'] })
+      pushToast({
+        tone: 'success',
+        title: `Master AWB ${created.master_awb} created`,
+        detail: `Generated ${created.expected_box_count} child piece(s)`,
+      })
     },
     onError: (err: Error) => {
-      setActionInfo(null)
-      setActionError(err.message)
+      pushToast({ tone: 'error', title: 'Could not create Master AWB', detail: err.message })
     },
   })
 
@@ -81,14 +87,17 @@ export default function ShipmentsPage() {
     mutationFn: ({ batchId, shipmentId }: { batchId: string; shipmentId: string }) =>
       assignBatchShipments(batchId, { shipment_ids: [shipmentId], actor }),
     onSuccess: (batch) => {
-      setActionError(null)
-      setActionInfo(`Assigned shipment to ${batch.batch_id}.`)
       qc.invalidateQueries({ queryKey: ['shipments'] })
       qc.invalidateQueries({ queryKey: ['batches'] })
+      qc.invalidateQueries({ queryKey: ['batchDetail'] })
+      pushToast({
+        tone: 'info',
+        title: `Staged into ${batch.batch_id}`,
+        detail: `${batch.shipment_count} shipment(s) now manifested`,
+      })
     },
     onError: (err: Error) => {
-      setActionInfo(null)
-      setActionError(err.message)
+      pushToast({ tone: 'error', title: 'Batch assignment blocked', detail: err.message })
     },
   })
 
@@ -99,35 +108,41 @@ export default function ShipmentsPage() {
   const defaultPromised = promisedDate || summary.data?.business_date || '2025-08-09'
   const rows = shipments.data ?? []
 
+  const previewPieces = useMemo(() => {
+    const clean = (awb || 'SLM-9001').trim().toUpperCase()
+    return Array.from({ length: Math.min(8, Math.max(1, boxCount)) }, (_, i) => `${clean}-B${i + 1}`)
+  }, [awb, boxCount])
+
   return (
     <div className="page">
       <div className="heading">
         <div>
           <small className="eyebrow">MASTER AWB &amp; CHILD-PIECE REGISTRY</small>
-          <h1>Shipments</h1>
-          <p>Create Master AWBs, inspect piece completeness, and stage parcels into dispatch batches.</p>
+          <h1>Freight queue</h1>
+          <p>Create Master AWBs, filter operational states, stage parcels into dispatch batches, and inspect pieces live.</p>
         </div>
         <div className="head-actions">
           <button
             type="button"
+            className="btn"
+            onClick={() => setShowCsvModal(true)}
+          >
+            <FileSpreadsheet size={15} /> Delhivery CSV Sync
+          </button>
+          <button
+            type="button"
             className="btn primary"
-            onClick={() => {
-              setActionError(null)
-              setShowCreate((v) => !v)
-            }}
+            onClick={() => setShowCreate((v) => !v)}
           >
             {showCreate ? <X size={15} /> : <Plus size={15} />}
-            {showCreate ? 'Close form' : 'New Master AWB'}
+            {showCreate ? 'Close drawer' : 'New Master AWB'}
           </button>
         </div>
       </div>
 
-      {actionError && <div className="error">{actionError}</div>}
-      {actionInfo && <div className="notice">{actionInfo}</div>}
-
       {showCreate && (
         <form
-          className="panel form-panel"
+          className="panel form-panel slide-down"
           onSubmit={(e) => {
             e.preventDefault()
             createMut.mutate({
@@ -145,7 +160,7 @@ export default function ShipmentsPage() {
             })
           }}
         >
-          <small>CREATE MASTER AWB + GENERATE CHILD PIECES</small>
+          <small>CREATE MASTER AWB + LIVE CHILD PIECE GENERATOR</small>
           <div className="form-grid">
             <label>
               <span>Master AWB</span>
@@ -217,6 +232,17 @@ export default function ShipmentsPage() {
               <input value={actor} onChange={(e) => setActor(e.target.value)} />
             </label>
           </div>
+          <div className="piece-preview-row">
+            <small>GENERATED CHILD BARCODES:</small>
+            <div className="pills">
+              {previewPieces.map((code) => (
+                <span key={code} className="mono-chip">
+                  {code}
+                </span>
+              ))}
+              {boxCount > 8 && <small>+{boxCount - 8} more</small>}
+            </div>
+          </div>
           <div className="form-actions">
             <button type="submit" className="btn primary" disabled={createMut.isPending}>
               {createMut.isPending ? 'Creating…' : `Create AWB & ${boxCount} piece(s)`}
@@ -264,112 +290,151 @@ export default function ShipmentsPage() {
         </div>
       </div>
 
-      <div className="tools">
-        <div className="search">
-          <Search size={15} />
-          <input
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder="Search AWB, customer or pincode"
-          />
+      <div className="command-workspace">
+        <div className="queue-column">
+          <div className="tools">
+            <div className="search">
+              <Search size={15} />
+              <input
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Search AWB, customer or pincode"
+              />
+            </div>
+            <small>{rows.length} SHIPMENT(S)</small>
+          </div>
+
+          <div className="tablebox">
+            <table>
+              <thead>
+                <tr>
+                  <th>WAYBILL / ORDER #</th>
+                  <th>CLIENT / PIN</th>
+                  <th>TYPE / AMOUNT</th>
+                  <th>DISPATCH CENTER</th>
+                  <th>NSL / REMARKS</th>
+                  <th>MPS / DWS WT</th>
+                  <th>STATUS / BATCH</th>
+                  <th>ACTIONS</th>
+                </tr>
+              </thead>
+              <tbody>
+                {shipments.isLoading ? (
+                  <tr>
+                    <td colSpan={8} className="empty">
+                      Loading shipments…
+                    </td>
+                  </tr>
+                ) : rows.length === 0 ? (
+                  <tr>
+                    <td colSpan={8} className="empty">
+                      No shipments match the selected filters.
+                    </td>
+                  </tr>
+                ) : (
+                  rows.slice(0, 100).map((s: Shipment) => (
+                    <tr
+                      key={s.shipment_id}
+                      className={selectedId === s.shipment_id ? 'row-selected' : 'row-interactive'}
+                      onClick={() => setSelectedId(s.shipment_id)}
+                    >
+                      <td>
+                        <span className="awb">{s.master_awb}</span>
+                        <small>{s.order_id}</small>
+                      </td>
+                      <td>
+                        {s.customer_name}
+                        <small>
+                          {s.city} · {s.region} · {s.pincode}
+                        </small>
+                      </td>
+                      <td>
+                        <span className={`pay ${s.payment_mode}`}>
+                          {s.payment_mode === 'cod' ? 'COD' : 'PRE-PAID'}
+                        </span>
+                        <small>
+                          ₹{s.order_value}
+                          {s.cod_amount > 0 ? ` · COD ₹${s.cod_amount}` : ''}
+                        </small>
+                      </td>
+                      <td>
+                        <span className="center-name">{s.dispatch_center}</span>
+                        <small>{s.scan_location}</small>
+                      </td>
+                      <td>
+                        <span className="mono-chip">{s.nsl_current_code}</span>
+                        <small className="remark-cell">{s.remarks}</small>
+                      </td>
+                      <td>
+                        <span className={s.pieces_scanned < s.pieces_expected ? 'bad' : 'good'}>
+                          {s.pieces_scanned}/{s.pieces_expected} MPS
+                        </span>
+                        <small>
+                          {s.dws_weight_g}g · {s.dimensions_cm}
+                        </small>
+                      </td>
+                      <td>
+                        <span className={stateBadgeClass(s.lifecycle_state)}>
+                          {s.current_status} · {s.lifecycle_state.replaceAll('_', ' ')}
+                        </span>
+                        {s.dispatch_batch_id ? (
+                          <small>
+                            <Link
+                              className="awb"
+                              to={`/dispatch?batch=${encodeURIComponent(s.dispatch_batch_id)}`}
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              {s.dispatch_batch_id}
+                            </Link>
+                          </small>
+                        ) : s.hold_until ? (
+                          <small>Hold until {s.hold_until}</small>
+                        ) : (
+                          <small>Unassigned</small>
+                        )}
+                      </td>
+                      <td onClick={(e) => e.stopPropagation()}>
+                        <div className="row-actions">
+                          {!s.dispatch_batch_id &&
+                            activeBatchId &&
+                            !['HELD', 'DISPATCHED', 'SPLIT_DISPATCHED', 'DELIVERED'].includes(
+                              s.lifecycle_state
+                            ) && (
+                              <button
+                                type="button"
+                                className="btn xs"
+                                onClick={() =>
+                                  assignMut.mutate({
+                                    batchId: activeBatchId,
+                                    shipmentId: s.shipment_id,
+                                  })
+                                }
+                                disabled={assignMut.isPending}
+                              >
+                                <Boxes size={13} /> + {activeBatchId}
+                              </button>
+                            )}
+                          <Link className="btn xs ghost" to={`/shipments/${s.shipment_id}`}>
+                            Full <ArrowUpRight size={13} />
+                          </Link>
+                        </div>
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
         </div>
-        <small>{rows.length} SHIPMENT(S)</small>
+
+        <ShipmentInspector shipmentId={selectedId} onClose={() => setSelectedId(null)} />
       </div>
 
-      <div className="tablebox">
-        <table>
-          <thead>
-            <tr>
-              <th>MASTER AWB</th>
-              <th>CUSTOMER</th>
-              <th>PAYMENT</th>
-              <th>BOXES</th>
-              <th>BATCH</th>
-              <th>STATE</th>
-              <th>ACTIONS</th>
-            </tr>
-          </thead>
-          <tbody>
-            {shipments.isLoading ? (
-              <tr>
-                <td colSpan={7} className="empty">
-                  Loading shipments…
-                </td>
-              </tr>
-            ) : rows.length === 0 ? (
-              <tr>
-                <td colSpan={7} className="empty">
-                  No shipments match the selected filters.
-                </td>
-              </tr>
-            ) : (
-              rows.slice(0, 100).map((s: Shipment) => (
-                <tr key={s.shipment_id}>
-                  <td>
-                    <Link className="awb" to={`/shipments/${s.shipment_id}`}>
-                      {s.master_awb}
-                      <small>{s.shipment_id}</small>
-                    </Link>
-                  </td>
-                  <td>
-                    {s.customer_name}
-                    <small>
-                      {s.customer_type} · {s.pincode}
-                    </small>
-                  </td>
-                  <td>
-                    <span className={`pay ${s.payment_mode}`}>{s.payment_mode.toUpperCase()}</span>
-                  </td>
-                  <td>
-                    <span className={s.pieces_scanned < s.pieces_expected ? 'bad' : 'good'}>
-                      {s.pieces_scanned}/{s.pieces_expected}
-                    </span>
-                    {s.split_authorized && <small>SPLIT AUTH</small>}
-                  </td>
-                  <td>
-                    {s.dispatch_batch_id ? (
-                      <Link className="mono-chip" to="/dispatch">
-                        {s.dispatch_batch_id}
-                      </Link>
-                    ) : (
-                      <small>—</small>
-                    )}
-                  </td>
-                  <td>
-                    <span className={stateBadgeClass(s.lifecycle_state)}>
-                      {s.lifecycle_state.replaceAll('_', ' ')}
-                    </span>
-                    {s.hold_until && <small>Hold until {s.hold_until}</small>}
-                  </td>
-                  <td>
-                    <div className="row-actions">
-                      {!s.dispatch_batch_id &&
-                        activeBatchId &&
-                        !['HELD', 'DISPATCHED', 'SPLIT_DISPATCHED', 'DELIVERED'].includes(
-                          s.lifecycle_state
-                        ) && (
-                          <button
-                            type="button"
-                            className="btn xs"
-                            onClick={() =>
-                              assignMut.mutate({ batchId: activeBatchId, shipmentId: s.shipment_id })
-                            }
-                            disabled={assignMut.isPending}
-                          >
-                            <Boxes size={12} /> + {activeBatchId}
-                          </button>
-                        )}
-                      <Link className="btn xs ghost" to={`/shipments/${s.shipment_id}`}>
-                        Inspect <ArrowUpRight size={12} />
-                      </Link>
-                    </div>
-                  </td>
-                </tr>
-              ))
-            )}
-          </tbody>
-        </table>
-      </div>
+      <DelhiveryCsvModal
+        open={showCsvModal}
+        onClose={() => setShowCsvModal(false)}
+        currentState={stateFilter}
+      />
     </div>
   )
 }
