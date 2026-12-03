@@ -5,7 +5,7 @@ from app.config import settings
 from app.clock import get_today
 from app.database import init_db, get_db
 from app.models import DispatchBatch, HubOperation, Shipment
-from app.routers import audit, batches, integrations, shipments
+from app.routers import analytics, audit, batches, integrations, shipments
 from app.schemas import DashboardSummary
 from app.services.state_machine import ACTIVE_HUB_STATES
 
@@ -28,6 +28,7 @@ app.include_router(shipments.router)
 app.include_router(batches.router)
 app.include_router(audit.router)
 app.include_router(integrations.router)
+app.include_router(analytics.router)
 
 
 @app.get("/health")

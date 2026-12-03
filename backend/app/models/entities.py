@@ -125,6 +125,8 @@ class Recommendation(Base):
     hold_until: Mapped[object | None] = mapped_column(Date)
     aging_category: Mapped[str] = mapped_column(String(16), default="none")
     scorer_type: Mapped[str] = mapped_column(String(12), default="rule")
+    status: Mapped[str] = mapped_column(String(16), default="pending")
+    acted_by: Mapped[str | None] = mapped_column(String(120), nullable=True)
 
 class SupervisorAuditLog(Base):
     __tablename__ = "supervisor_audit_logs"

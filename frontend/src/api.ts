@@ -1,10 +1,13 @@
 import type {
+  AnalyticsOverview,
   AuditLog,
   BatchDetail,
   BatchSummary,
   BoxScan,
+  CustomerContact,
   CustomerOption,
   DelhiveryImportResult,
+  Recommendation,
   Shipment,
   ShipmentDetail,
   ShipmentPiece,
@@ -238,3 +241,68 @@ export function getDelhiveryExportUrl(params?: {
   const qStr = qs.toString()
   return `${API}/integrations/delhivery/export${qStr ? `?${qStr}` : ''}`
 }
+
+export const getRecommendations = (params?: {
+  action?: string
+  urgency?: string
+  status?: string
+  shipment_id?: string
+  auto_generate?: boolean
+}) => {
+  const qs = new URLSearchParams()
+  if (params?.action) qs.set('action', params.action)
+  if (params?.urgency) qs.set('urgency', params.urgency)
+  if (params?.status) qs.set('status', params.status)
+  if (params?.shipment_id) qs.set('shipment_id', params.shipment_id)
+  if (params?.auto_generate) qs.set('auto_generate', 'true')
+  const qStr = qs.toString()
+  return request<Recommendation[]>(`/recommendations${qStr ? `?${qStr}` : ''}`)
+}
+
+export const generateRecommendations = (actor = 'decision_engine') =>
+  request<Recommendation[]>('/recommendations/generate', {
+    method: 'POST',
+    body: JSON.stringify({ actor }),
+  })
+
+export const applyRecommendation = (
+  recommendationId: string,
+  payload: { actor: string; override_action?: string; override_reason?: string }
+) =>
+  request<{ recommendation_id: string; status: string; lifecycle_state: string }>(
+    `/recommendations/${encodeURIComponent(recommendationId)}/apply`,
+    { method: 'POST', body: JSON.stringify(payload) }
+  )
+
+export const getContacts = (params?: { shipment_id?: string; limit?: number }) => {
+  const qs = new URLSearchParams()
+  qs.set('limit', String(params?.limit ?? 100))
+  if (params?.shipment_id) qs.set('shipment_id', params.shipment_id)
+  return request<CustomerContact[]>(`/contacts?${qs.toString()}`)
+}
+
+export const simulateContact = (payload: {
+  shipment_id: string
+  channel: string
+  actor: string
+  forced_response?: string
+}) =>
+  request<CustomerContact>('/contacts/simulate', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+
+export const simulateBatchContacts = (payload: {
+  channel: string
+  actor: string
+  limit?: number
+}) =>
+  request<CustomerContact[]>('/contacts/simulate-batch', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+
+export const getAnalyticsOverview = () => request<AnalyticsOverview>('/analytics/overview')
+
+export const retrainDeliveryModel = () =>
+  request<AnalyticsOverview>('/analytics/train', { method: 'POST' })

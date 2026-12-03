@@ -4,17 +4,23 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   ArrowUpRight,
   Boxes,
+  Check,
   Lock,
+  MessageSquare,
   ShieldAlert,
+  Sparkles,
   Split,
   Unlock,
   X,
 } from 'lucide-react'
 import {
+  applyRecommendation,
   getAuditLogs,
+  getRecommendations,
   getShipment,
   hardHoldShipment,
   releaseHoldShipment,
+  simulateContact,
   splitDispatchShipment,
   transitionShipmentState,
 } from '../api'
@@ -54,6 +60,12 @@ export function ShipmentInspector({
     enabled: Boolean(shipmentId),
   })
 
+  const recQ = useQuery({
+    queryKey: ['recommendations', 'inspector', shipmentId],
+    queryFn: () => getRecommendations({ shipment_id: shipmentId!, status: 'pending', auto_generate: true }),
+    enabled: Boolean(shipmentId),
+  })
+
   const invalidate = () => {
     qc.invalidateQueries({ queryKey: ['shipment', shipmentId] })
     qc.invalidateQueries({ queryKey: ['shipments'] })
@@ -61,7 +73,39 @@ export function ShipmentInspector({
     qc.invalidateQueries({ queryKey: ['batches'] })
     qc.invalidateQueries({ queryKey: ['batchDetail'] })
     qc.invalidateQueries({ queryKey: ['auditLogs'] })
+    qc.invalidateQueries({ queryKey: ['recommendations'] })
+    qc.invalidateQueries({ queryKey: ['contacts'] })
+    qc.invalidateQueries({ queryKey: ['analyticsOverview'] })
   }
+
+  const applyRecMut = useMutation({
+    mutationFn: (recId: string) => applyRecommendation(recId, { actor }),
+    onSuccess: (res) => {
+      invalidate()
+      pushToast({
+        tone: 'success',
+        title: 'AI Recommendation Applied',
+        detail: `Load transitioned to ${res.lifecycle_state}`,
+      })
+    },
+    onError: (err: Error) =>
+      pushToast({ tone: 'error', title: 'Could not apply AI action', detail: err.message }),
+  })
+
+  const contactMut = useMutation({
+    mutationFn: (channel: string) =>
+      simulateContact({ shipment_id: shipmentId!, channel, actor }),
+    onSuccess: (c) => {
+      invalidate()
+      pushToast({
+        tone: c.response === 'confirmed' ? 'success' : c.response === 'declined_early' ? 'warn' : 'info',
+        title: `${c.channel.toUpperCase()} → ${c.response.toUpperCase()}`,
+        detail: `State: ${c.lifecycle_state}${c.requested_date ? ` · Date: ${c.requested_date}` : ''}`,
+      })
+    },
+    onError: (err: Error) =>
+      pushToast({ tone: 'error', title: 'Outreach simulation failed', detail: err.message }),
+  })
 
   const transitionMut = useMutation({
     mutationFn: (targetState: string) =>
@@ -275,6 +319,56 @@ export function ShipmentInspector({
               ))}
             </div>
           </div>
+
+          {!isTerminal && (
+            <div className="inspector-card">
+              <div className="inspector-card-head">
+                <small>AI DECISION &amp; CUSTOMER SIM</small>
+                <Sparkles size={13} />
+              </div>
+              {recQ.data?.[0] ? (
+                <div className="stack">
+                  <div className="inspector-status-row">
+                    <span className="mono-chip">{recQ.data[0].action}</span>
+                    <span className="good">{recQ.data[0].readiness_score}/100</span>
+                    <small className="mono">
+                      ML {Math.round((recQ.data[0].predicted_probability ?? 0) * 100)}%
+                    </small>
+                  </div>
+                  <div className="pills">
+                    {recQ.data[0].reason_codes.slice(0, 3).map((code) => (
+                      <span key={code} className="state">
+                        {code}
+                      </span>
+                    ))}
+                  </div>
+                  <button
+                    type="button"
+                    className="btn xs primary"
+                    onClick={() => applyRecMut.mutate(recQ.data![0].recommendation_id)}
+                    disabled={applyRecMut.isPending}
+                  >
+                    <Check size={12} /> Apply {recQ.data[0].action}
+                  </button>
+                </div>
+              ) : (
+                <small className="muted-note">No pending recommendation — visit Analytics &amp; ML to rescore.</small>
+              )}
+              <div className="pills mt-sm">
+                {(['whatsapp', 'ivr', 'sms'] as const).map((ch) => (
+                  <button
+                    key={ch}
+                    type="button"
+                    className="btn xs"
+                    onClick={() => contactMut.mutate(ch)}
+                    disabled={contactMut.isPending}
+                  >
+                    <MessageSquare size={11} /> Sim {ch.toUpperCase()}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
 
           {!isTerminal && (
             <div className="inspector-card">

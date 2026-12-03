@@ -293,3 +293,66 @@ class DelhiveryCsvImportResult(BaseModel):
     missing_piece_placeholders: int
     warnings: list[str]
     master_awbs: list[str]
+
+
+class RecommendationOut(BaseModel):
+    recommendation_id: str
+    shipment_id: str
+    master_awb: str
+    customer_name: str
+    customer_type: str
+    lifecycle_state: str
+    payment_mode: str
+    cod_amount: int
+    created_at: datetime
+    readiness_score: int
+    urgency: str
+    predicted_probability: float | None
+    action: str
+    reason_codes: list[str]
+    hold_until: date | None
+    aging_category: str
+    scorer_type: str
+    status: str
+    acted_by: str | None = None
+
+
+class GenerateRecommendationsRequest(BaseModel):
+    actor: str = "decision_engine"
+
+
+class ApplyRecommendationRequest(BaseModel):
+    actor: str = Field(min_length=1, max_length=120)
+    override_action: str | None = None
+    override_reason: str | None = None
+
+
+class CustomerContactOut(BaseModel):
+    contact_id: str
+    shipment_id: str
+    master_awb: str
+    customer_name: str
+    lifecycle_state: str
+    contact_time: datetime
+    channel: str
+    response: str
+    requested_date: date | None
+
+
+class SimulateContactRequest(BaseModel):
+    shipment_id: str
+    channel: str = "whatsapp"
+    actor: str = "customer_sim"
+    forced_response: str | None = None
+    requested_date: date | None = None
+
+
+class SimulateBatchContactsRequest(BaseModel):
+    channel: str = "whatsapp"
+    actor: str = "customer_sim"
+    limit: int = Field(default=15, ge=1, le=100)
+
+
+class AnalyticsOverviewOut(BaseModel):
+    model: dict
+    active_summary: dict

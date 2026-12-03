@@ -65,6 +65,13 @@ export function CommandPalette({
         meta: 'Immutable transition, hold & split dispatch trail',
         path: '/audit',
       },
+      {
+        id: 'nav-analytics',
+        group: 'WORKSPACE',
+        label: 'Analytics, ML & Decision Engine',
+        meta: 'Delivery probability model, AI recommendations & customer outreach simulator',
+        path: '/analytics',
+      },
     ].filter((item) => !q || item.label.toLowerCase().includes(q) || item.meta.toLowerCase().includes(q))
 
     const batchItems: CommandItem[] = (batchesQ.data ?? [])

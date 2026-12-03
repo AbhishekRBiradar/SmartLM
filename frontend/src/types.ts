@@ -202,3 +202,84 @@ export type DelhiveryImportResult = {
   warnings: string[]
   master_awbs: string[]
 }
+
+export type Recommendation = {
+  recommendation_id: string
+  shipment_id: string
+  master_awb: string
+  customer_name: string
+  customer_type: string
+  lifecycle_state: string
+  payment_mode: string
+  cod_amount: number
+  created_at: string
+  readiness_score: number
+  urgency: string
+  predicted_probability: number | null
+  action: string
+  reason_codes: string[]
+  hold_until: string | null
+  aging_category: string
+  scorer_type: string
+  status: string
+  acted_by: string | null
+}
+
+export type CustomerContact = {
+  contact_id: string
+  shipment_id: string
+  master_awb: string
+  customer_name: string
+  lifecycle_state: string
+  contact_time: string
+  channel: string
+  response: string
+  requested_date: string | null
+}
+
+export type AnalyticsOverview = {
+  model: {
+    mode: string
+    train_samples: number
+    test_samples: number
+    accuracy: number
+    roc_auc: number
+    brier_score: number
+    global_success_rate_pct: number
+    trained_at: string
+    feature_importance: {
+      feature: string
+      label: string
+      weight: number
+      direction: 'positive' | 'negative'
+    }[]
+    calibration: {
+      bucket: string
+      count: number
+      predicted_pct: number
+      actual_pct: number
+    }[]
+    weekday_stats: {
+      day_index: number
+      day: string
+      attempts: number
+      success_rate: number
+    }[]
+    pincode_stats: {
+      pincode: string
+      attempts: number
+      success_rate: number
+    }[]
+  }
+  active_summary: {
+    total_active: number
+    recommendations_pending: number
+    avg_readiness_score: number
+    avg_predicted_prob_pct: number
+    action_counts: Record<string, number>
+    urgency_counts: Record<string, number>
+    estimated_failed_attempts_prevented: number
+    estimated_cost_saved: number
+    cost_per_failed_attempt: number
+  }
+}

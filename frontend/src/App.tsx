@@ -19,6 +19,7 @@ import ShipmentsPage from './pages/ShipmentsPage'
 import ShipmentDetailPage from './pages/ShipmentDetailPage'
 import DispatchValidationPage from './pages/DispatchValidationPage'
 import AuditLogPage from './pages/AuditLogPage'
+import AnalyticsPage from './pages/AnalyticsPage'
 
 function Shell({ children }: { children: React.ReactNode }) {
   const location = useLocation()
@@ -39,13 +40,15 @@ function Shell({ children }: { children: React.ReactNode }) {
 
   const routeLabel = location.pathname.startsWith('/dispatch')
     ? 'DISPATCH_VALIDATION'
-    : location.pathname.startsWith('/shipments/')
-      ? 'LOAD_PROFILE'
-      : location.pathname.startsWith('/shipments')
-        ? 'FREIGHT_QUEUE'
-        : location.pathname.startsWith('/audit')
-          ? 'AUDIT_STREAM'
-          : 'OPERATIONS_COMMAND'
+    : location.pathname.startsWith('/analytics')
+      ? 'ANALYTICS_ML'
+      : location.pathname.startsWith('/shipments/')
+        ? 'LOAD_PROFILE'
+        : location.pathname.startsWith('/shipments')
+          ? 'FREIGHT_QUEUE'
+          : location.pathname.startsWith('/audit')
+            ? 'AUDIT_STREAM'
+            : 'OPERATIONS_COMMAND'
 
   return (
     <div className="shell">
@@ -86,11 +89,11 @@ function Shell({ children }: { children: React.ReactNode }) {
         </NavLink>
 
         <label className="nav-section-gap">TELEMETRY_LAB</label>
-        <div className="nav muted">
+        <NavLink className={({ isActive }) => (isActive ? 'nav active' : 'nav')} to="/analytics">
           <Activity size={15} />
           <span>Analytics &amp; ML</span>
-          <i>PHASE 3+</i>
-        </div>
+          <i className="nav-badge accent">AI</i>
+        </NavLink>
 
         <button
           type="button"
@@ -104,7 +107,7 @@ function Shell({ children }: { children: React.ReactNode }) {
 
         <div className="sidefoot">
           <span className="pulse-dot" /> Synthetic demo live
-          <small>PHASE 2 · INTEGRITY ACTIVE</small>
+          <small>PHASE 3 · DECISION &amp; ML ACTIVE</small>
         </div>
       </aside>
 
@@ -143,6 +146,9 @@ function Shell({ children }: { children: React.ReactNode }) {
           <NavLink className={({ isActive }) => (isActive ? 'pill active' : 'pill')} to="/audit">
             Audit
           </NavLink>
+          <NavLink className={({ isActive }) => (isActive ? 'pill active' : 'pill')} to="/analytics">
+            Analytics &amp; ML
+          </NavLink>
         </nav>
 
         <div className="route-stage" key={location.pathname}>
@@ -165,6 +171,7 @@ export default function App() {
           <Route path="/shipments/:id" element={<ShipmentDetailPage />} />
           <Route path="/dispatch" element={<DispatchValidationPage />} />
           <Route path="/audit" element={<AuditLogPage />} />
+          <Route path="/analytics" element={<AnalyticsPage />} />
         </Routes>
       </Shell>
     </ToastProvider>

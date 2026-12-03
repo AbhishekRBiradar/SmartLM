@@ -33,6 +33,10 @@ _SQLITE_MIGRATIONS: dict[str, list[tuple[str, str]]] = {
         ("to_state", "VARCHAR(30)"),
         ("details", "JSON"),
     ],
+    "recommendations": [
+        ("status", "VARCHAR(16) DEFAULT 'pending'"),
+        ("acted_by", "VARCHAR(120)"),
+    ],
 }
 
 

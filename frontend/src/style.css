@@ -1726,6 +1726,28 @@ section {
   background: #e77d70;
 }
 
+.feature-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 8px;
+}
+
+.feature-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.feature-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  color: #c7c6b8;
+}
+
 @media (max-width: 1180px) {
   .command-workspace {
     grid-template-columns: 1fr;
