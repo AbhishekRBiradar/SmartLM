@@ -56,6 +56,9 @@ _COLUMN_MIGRATIONS: dict[str, list[tuple[str, str, str]]] = {
         ("analysis_mode", "VARCHAR(32) DEFAULT 'pixel_baseline'", "VARCHAR(32) DEFAULT 'pixel_baseline'"),
         ("damage_probability", "FLOAT", "DOUBLE PRECISION"),
         ("pixel_features", "JSON", "JSONB"),
+        ("verified_damaged", "BOOLEAN", "BOOLEAN"),
+        ("verified_by", "VARCHAR(120)", "VARCHAR(120)"),
+        ("verified_at", "DATETIME", "TIMESTAMP"),
     ],
 }
 

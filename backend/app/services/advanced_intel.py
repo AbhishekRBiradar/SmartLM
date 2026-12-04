@@ -223,7 +223,74 @@ def inspect_box_cv(
         "notes": rec.notes,
         "inspector": rec.inspector,
         "inspected_at": rec.inspected_at,
+        "verified_damaged": getattr(rec, "verified_damaged", None),
+        "verified_by": getattr(rec, "verified_by", None),
+        "verified_at": getattr(rec, "verified_at", None),
         "auto_held": auto_held,
+        "resulting_state": shipment.lifecycle_state,
+    }
+
+
+def verify_cv_inspection(
+    db: Session,
+    *,
+    inspection_id: str,
+    verified_damaged: bool,
+    notes: str | None = None,
+    actor: str = "supervisor",
+) -> dict:
+    """Record ground-truth parcel condition verification on a stored dock CV inspection."""
+    rec = db.query(CVInspection).filter(CVInspection.inspection_id == inspection_id).first()
+    if not rec:
+        raise HTTPException(status_code=404, detail="CV inspection not found")
+    shipment = db.query(Shipment).filter(Shipment.shipment_id == rec.shipment_id).first()
+    if not shipment:
+        raise HTTPException(status_code=404, detail="Linked shipment not found")
+
+    now = get_now()
+    rec.verified_damaged = bool(verified_damaged)
+    rec.verified_by = actor.strip() or "supervisor"
+    rec.verified_at = now
+    if notes and notes.strip():
+        rec.notes = f"{rec.notes} · Verified: {notes.strip()}" if rec.notes else f"Verified: {notes.strip()}"
+
+    record_audit(
+        db,
+        actor=actor,
+        supervisor_action="CV_OUTCOME_VERIFIED",
+        shipment_id=shipment.shipment_id,
+        override_reason=f"Verified parcel damaged={verified_damaged} (predicted={rec.condition_grade})",
+        details={
+            "inspection_id": rec.inspection_id,
+            "condition_grade": rec.condition_grade,
+            "verified_damaged": bool(verified_damaged),
+        },
+    )
+    db.commit()
+    db.refresh(rec)
+    return {
+        "inspection_id": rec.inspection_id,
+        "shipment_id": rec.shipment_id,
+        "master_awb": shipment.master_awb,
+        "piece_id": rec.piece_id,
+        "filename": rec.filename,
+        "image_format": rec.image_format,
+        "width_px": rec.width_px,
+        "height_px": rec.height_px,
+        "cv_integrity_score": rec.cv_integrity_score,
+        "condition_grade": rec.condition_grade,
+        "detected_flags": rec.detected_flags or [],
+        "barcode_detected": rec.barcode_detected,
+        "analysis_mode": rec.analysis_mode,
+        "damage_probability": rec.damage_probability,
+        "pixel_features": rec.pixel_features,
+        "notes": rec.notes,
+        "inspector": rec.inspector,
+        "inspected_at": rec.inspected_at,
+        "verified_damaged": rec.verified_damaged,
+        "verified_by": rec.verified_by,
+        "verified_at": rec.verified_at,
+        "auto_held": False,
         "resulting_state": shipment.lifecycle_state,
     }
 
@@ -253,6 +320,9 @@ def list_cv_inspections(db: Session, *, shipment_id: str | None = None, limit: i
             "notes": r.notes,
             "inspector": r.inspector,
             "inspected_at": r.inspected_at,
+            "verified_damaged": getattr(r, "verified_damaged", None),
+            "verified_by": getattr(r, "verified_by", None),
+            "verified_at": getattr(r, "verified_at", None),
             "auto_held": False,
             "resulting_state": s.lifecycle_state,
         }

@@ -476,6 +476,9 @@ export type CVInspection = {
   notes: string | null
   inspector: string
   inspected_at: string
+  verified_damaged?: boolean | null
+  verified_by?: string | null
+  verified_at?: string | null
   auto_held: boolean
   resulting_state: string
 }
@@ -610,8 +613,72 @@ export type OutcomeScorecard = {
   generated_at: string
   business_date: string
   scorer_mode: 'hybrid' | 'rule' | string
+  source_cohort?: 'all' | 'external' | 'synthetic' | string
   methodology: ScorecardMethodology
   modules: ScorecardModule[]
+}
+
+export type ValidationReport = {
+  generated_at: string
+  scorer_mode: string
+  source_cohort: string
+  workstream_a_schema_audit: {
+    total_shipments: number
+    completed_shipments: number
+    source_breakdown: Record<string, number>
+    field_coverage: Array<{
+      field: string
+      present: number
+      total: number
+      coverage_pct: number | null
+    }>
+    inconsistencies: Record<string, number>
+  }
+  workstream_b_rto_validation: {
+    holdout_count: number
+    model_mode: string
+    decision_threshold: number
+    roc_auc: number
+    confusion_matrix: { tp: number; fp: number; tn: number; fn: number } | null
+    calibration: Array<{
+      bucket: string
+      count: number
+      predicted_pct: number
+      actual_pct: number
+    }>
+    feasibility: {
+      rto_with_prior_failed_attempts: number
+      flagged_with_prior_attempts: number
+      rto_single_final_attempt_only: number
+      flagged_pre_first_attempt: number
+    }
+  }
+  workstream_c_damage_validation: {
+    supported_formats: string[]
+    benchmark_dataset: string
+    baseline_metrics: Record<string, number>
+    trained_metrics: Record<string, number>
+    live_dock_summary: {
+      total_dock: number
+      damaged_hold: number
+      minor_scuff: number
+      pass_count: number
+      auto_held: number
+      format_counts: Record<string, number>
+      verified_count: number
+      live_metrics: {
+        verified_count: number
+        tp: number
+        fp: number
+        tn: number
+        fn: number
+        precision: number
+        recall: number
+        false_negative_rate: number
+      } | null
+    }
+  }
+  workstream_d_scorecard: OutcomeScorecard
 }
 
 export type ExternalDecision = {

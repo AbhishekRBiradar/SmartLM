@@ -39,6 +39,7 @@ import {
   retrainDeliveryModel,
   runCVInspection,
   simulateBatchContacts,
+  verifyCVInspection,
 } from '../api'
 import { AnimatedNumber } from '../components/AnimatedNumber'
 import { useAuth } from '../components/AuthContext'
@@ -190,6 +191,8 @@ export default function AnalyticsPage() {
     qc.invalidateQueries({ queryKey: ['shipments'] })
     qc.invalidateQueries({ queryKey: ['summary'] })
     qc.invalidateQueries({ queryKey: ['auditLogs'] })
+    qc.invalidateQueries({ queryKey: ['outcomeScorecard'] })
+    qc.invalidateQueries({ queryKey: ['validationReport'] })
   }
 
   const genMut = useMutation({
@@ -284,6 +287,21 @@ export default function AnalyticsPage() {
     },
     onError: (e: Error) =>
       pushToast({ tone: 'error', title: 'CV inspection failed', detail: e.message }),
+  })
+
+  const verifyCvMut = useMutation({
+    mutationFn: ({ inspectionId, verifiedDamaged }: { inspectionId: string; verifiedDamaged: boolean }) =>
+      verifyCVInspection(inspectionId, { verified_damaged: verifiedDamaged }),
+    onSuccess: (res) => {
+      refreshAll()
+      pushToast({
+        tone: 'info',
+        title: `Verified ${res.master_awb}`,
+        detail: res.verified_damaged ? 'Marked ground-truth DAMAGED' : 'Marked ground-truth CLEAN',
+      })
+    },
+    onError: (e: Error) =>
+      pushToast({ tone: 'error', title: 'CV verification failed', detail: e.message }),
   })
 
   const handleCvImagePick = (file: File | undefined) => {
@@ -1096,7 +1114,7 @@ export default function AnalyticsPage() {
               )}
               <div className="inspector-card-head mt-sm">
                 <small>RECENT CV INSPECTIONS ({(cvListQ.data ?? []).length})</small>
-                <span className="mono">Real PNG pixel decode + defect flags</span>
+                <span className="mono">Real PNG &amp; JPEG pixel decode + defect verification</span>
               </div>
               {(cvListQ.data ?? []).length === 0 ? (
                 <div className="empty">No CV box inspections recorded yet.</div>
@@ -1112,6 +1130,11 @@ export default function AnalyticsPage() {
                           {cv.condition_grade} ({cv.cv_integrity_score}/100)
                         </span>
                         {cv.analysis_mode && <span className="mono-chip">{cv.analysis_mode}</span>}
+                        {cv.verified_damaged !== null && cv.verified_damaged !== undefined && (
+                          <span className={cv.verified_damaged ? 'bad' : 'good'}>
+                            VERIFIED: {cv.verified_damaged ? 'DAMAGED' : 'CLEAN'}
+                          </span>
+                        )}
                       </div>
                       <small>
                         {cv.filename} ({cv.image_format}
@@ -1121,6 +1144,30 @@ export default function AnalyticsPage() {
                         {cv.inspected_at.replace('T', ' ')}
                       </small>
                       {cv.notes && <p>{cv.notes}</p>}
+                      {canSupervise && (
+                        <div className="inline-controls mt-sm">
+                          <button
+                            type="button"
+                            className="btn xs ghost"
+                            disabled={verifyCvMut.isPending}
+                            onClick={() =>
+                              verifyCvMut.mutate({ inspectionId: cv.inspection_id, verifiedDamaged: false })
+                            }
+                          >
+                            Verify Clean
+                          </button>
+                          <button
+                            type="button"
+                            className="btn xs ghost"
+                            disabled={verifyCvMut.isPending}
+                            onClick={() =>
+                              verifyCvMut.mutate({ inspectionId: cv.inspection_id, verifiedDamaged: true })
+                            }
+                          >
+                            Verify Damaged
+                          </button>
+                        </div>
+                      )}
                     </div>
                   ))}
                 </div>

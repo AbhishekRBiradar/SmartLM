@@ -22,6 +22,7 @@ import type {
   ShipmentDetail,
   ShipmentPiece,
   Summary,
+  ValidationReport,
 } from './types'
 
 const API = import.meta.env.VITE_API_URL || 'http://127.0.0.1:8000'
@@ -523,5 +524,27 @@ export const runCVInspection = (payload: {
     body: JSON.stringify(payload),
   })
 
-export const getOutcomeScorecard = (mode: 'hybrid' | 'rule' = 'hybrid') =>
-  request<OutcomeScorecard>(`/evaluation/scorecard?mode=${encodeURIComponent(mode)}`)
+export const verifyCVInspection = (
+  inspectionId: string,
+  payload: { verified_damaged: boolean; notes?: string }
+) =>
+  request<CVInspection>(`/advanced/cv/inspections/${encodeURIComponent(inspectionId)}/verify`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+
+export const getOutcomeScorecard = (
+  mode: 'hybrid' | 'rule' = 'hybrid',
+  source: 'all' | 'external' | 'synthetic' = 'all'
+) =>
+  request<OutcomeScorecard>(
+    `/evaluation/scorecard?mode=${encodeURIComponent(mode)}&source=${encodeURIComponent(source)}`
+  )
+
+export const getValidationReport = (
+  mode: 'hybrid' | 'rule' = 'hybrid',
+  source: 'all' | 'external' | 'synthetic' = 'all'
+) =>
+  request<ValidationReport>(
+    `/evaluation/validation-report?mode=${encodeURIComponent(mode)}&source=${encodeURIComponent(source)}`
+  )

@@ -439,8 +439,16 @@ class CVInspectionOut(BaseModel):
     notes: str | None
     inspector: str
     inspected_at: datetime
+    verified_damaged: bool | None = None
+    verified_by: str | None = None
+    verified_at: datetime | None = None
     auto_held: bool = False
     resulting_state: str
+
+
+class VerifyCVInspectionRequest(BaseModel):
+    verified_damaged: bool
+    notes: str | None = Field(default=None, max_length=240)
 
 
 class ShipmentManifestAssign(BaseModel):
@@ -519,8 +527,19 @@ class OutcomeScorecardOut(BaseModel):
     generated_at: str
     business_date: str
     scorer_mode: str
+    source_cohort: str = "all"
     methodology: ScorecardMethodologyOut
     modules: list[ScorecardModuleOut]
+
+
+class ValidationReportOut(BaseModel):
+    generated_at: str
+    scorer_mode: str
+    source_cohort: str
+    workstream_a_schema_audit: dict
+    workstream_b_rto_validation: dict
+    workstream_c_damage_validation: dict
+    workstream_d_scorecard: OutcomeScorecardOut
 
 
 class SheetImportRequest(BaseModel):

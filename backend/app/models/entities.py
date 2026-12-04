@@ -179,6 +179,9 @@ class CVInspection(Base):
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)
     inspector: Mapped[str] = mapped_column(String(120), nullable=False)
     inspected_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    verified_damaged: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    verified_by: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    verified_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
 
 class User(Base):

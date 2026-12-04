@@ -5,6 +5,7 @@ import struct
 import zlib
 from dataclasses import dataclass
 from app.clock import get_now
+from app.services.jpeg_codec import decode_baseline_jpeg_rgb, encode_baseline_jpeg_rgb
 
 VISION_FEATURE_NAMES: tuple[str, ...] = (
     "mean_luminance",
@@ -205,15 +206,18 @@ def decode_image_bytes(image_base64: str | None) -> tuple[str, int | None, int |
         return "png", int(w), int(h), decoded
 
     if len(data) >= 4 and data[:2] == b"\xff\xd8":
+        decoded = decode_baseline_jpeg_rgb(data)
         i = 2
+        w_found: int | None = None
+        h_found: int | None = None
         while i + 9 < len(data):
             if data[i] != 0xFF:
                 i += 1
                 continue
             marker = data[i + 1]
             if marker in (0xC0, 0xC1, 0xC2):
-                h, w = struct.unpack(">HH", data[i + 5 : i + 9])
-                return "jpeg", int(w), int(h), None
+                h_found, w_found = struct.unpack(">HH", data[i + 5 : i + 9])
+                break
             if marker in (0xD8, 0xD9, 0x01) or 0xD0 <= marker <= 0xD7:
                 i += 2
                 continue
@@ -222,7 +226,7 @@ def decode_image_bytes(image_base64: str | None) -> tuple[str, int | None, int |
                 i += 2 + max(2, seg_len)
             else:
                 break
-        return "jpeg", None, None, None
+        return "jpeg", int(w_found) if w_found else None, int(h_found) if h_found else None, decoded
 
     if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
         return "webp", None, None, None
@@ -315,8 +319,8 @@ def score_pixel_baseline(features: dict[str, float]) -> tuple[float, list[str]]:
     return round(prob, 4), clues
 
 
-def _synth_parcel_png(rng: random.Random, *, damaged: bool) -> bytes:
-    """Render a labeled 32x32 RGB parcel surface PNG (corrugated box + label + optional damage defects)."""
+def _synth_parcel_rgb(rng: random.Random, *, damaged: bool) -> tuple[int, int, bytearray]:
+    """Render a 32x32 RGB parcel surface buffer (corrugated box + label + optional damage defects)."""
     w, h = 32, 32
     buf = bytearray(w * h * 3)
     # Base tan cardboard texture (approx RGB 198, 168, 130 with mild grain)
@@ -365,6 +369,11 @@ def _synth_parcel_png(rng: random.Random, *, damaged: bool) -> bytes:
                         buf[idx], buf[idx + 1], buf[idx + 2] = 35, 32, 30
                     else:
                         buf[idx], buf[idx + 1], buf[idx + 2] = 248, 245, 240
+    return w, h, buf
+
+
+def _synth_parcel_png(rng: random.Random, *, damaged: bool) -> bytes:
+    w, h, buf = _synth_parcel_rgb(rng, damaged=damaged)
     return _encode_rgb_png(w, h, buf)
 
 
@@ -372,6 +381,13 @@ def make_sample_parcel_png_b64(*, damaged: bool, seed: int = 7) -> str:
     """Generate a real decodable PNG (damaged or clean parcel) encoded as a data URL."""
     png = _synth_parcel_png(random.Random(seed), damaged=damaged)
     return "data:image/png;base64," + base64.b64encode(png).decode("ascii")
+
+
+def make_sample_parcel_jpg_b64(*, damaged: bool, seed: int = 7) -> str:
+    """Generate a real baseline JPEG (damaged or clean parcel) encoded as a data URL."""
+    w, h, buf = _synth_parcel_rgb(random.Random(seed), damaged=damaged)
+    jpg = encode_baseline_jpeg_rgb(w, h, buf)
+    return "data:image/jpeg;base64," + base64.b64encode(jpg).decode("ascii")
 
 
 def _eval_binary_metrics(labels: list[int], probs: list[float], threshold: float = 0.5) -> dict:

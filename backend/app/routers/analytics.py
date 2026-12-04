@@ -17,12 +17,14 @@ from app.schemas import (
     ShapExplanationOut,
     SimulateBatchContactsRequest,
     SimulateContactRequest,
+    VerifyCVInspectionRequest,
 )
 from app.services.advanced_intel import (
     get_congestion_and_forecast,
     get_cv_benchmark_metrics,
     inspect_box_cv,
     list_cv_inspections,
+    verify_cv_inspection,
 )
 from app.services.aging import get_aging_priority_queue
 from app.services.customer_sim import (
@@ -396,5 +398,21 @@ def run_cv_inspection(
         damage_flags=payload.damage_flags,
         simulated_condition=payload.simulated_condition,
         auto_hold_if_damaged=payload.auto_hold_if_damaged,
+        actor=current_user.username,
+    )
+
+
+@router.post("/advanced/cv/inspections/{inspection_id}/verify", response_model=CVInspectionOut)
+def verify_cv_outcome(
+    inspection_id: str,
+    payload: VerifyCVInspectionRequest,
+    current_user: User = Depends(require_roles("supervisor", "admin")),
+    db: Session = Depends(get_db),
+):
+    return verify_cv_inspection(
+        db,
+        inspection_id=inspection_id,
+        verified_damaged=payload.verified_damaged,
+        notes=payload.notes,
         actor=current_user.username,
     )

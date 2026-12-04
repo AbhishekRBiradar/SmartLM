@@ -37,14 +37,38 @@ def _fmt_rate(val: float | None, num: int | None = None, den: int | None = None)
     return f"{pct:.1f}%"
 
 
-def _load_completed_chronological(db: Session) -> tuple[list[Shipment], list[Shipment], list[Shipment]]:
-    completed = (
+def _normalize_source(source: str | None) -> str:
+    val = (source or "all").strip().lower()
+    return val if val in {"all", "external", "synthetic"} else "all"
+
+
+def _matches_source(shipment: Shipment | None, clean_source: str) -> bool:
+    if clean_source == "all" or shipment is None:
+        return True
+    has_ext = bool(getattr(shipment, "external_source", None))
+    return has_ext if clean_source == "external" else not has_ext
+
+
+def _apply_source_filter(query, clean_source: str):
+    if clean_source == "external":
+        return query.filter(Shipment.external_source.isnot(None))
+    if clean_source == "synthetic":
+        return query.filter(Shipment.external_source.is_(None))
+    return query
+
+
+def _load_completed_chronological(
+    db: Session,
+    *,
+    source: str = "all",
+) -> tuple[list[Shipment], list[Shipment], list[Shipment]]:
+    q = (
         db.query(Shipment)
         .options(joinedload(Shipment.customer), joinedload(Shipment.attempts))
         .filter(Shipment.lifecycle_state.in_(["DELIVERED", "RTO"]))
-        .order_by(Shipment.promised_date.asc(), Shipment.shipment_id.asc())
-        .all()
     )
+    q = _apply_source_filter(q, source)
+    completed = q.order_by(Shipment.promised_date.asc(), Shipment.shipment_id.asc()).all()
     if len(completed) >= 30:
         split_idx = max(20, int(len(completed) * 0.8))
         train_slice = completed[:split_idx]
@@ -360,15 +384,20 @@ def _evaluate_rto_prevention(
     }
 
 
-def _evaluate_damage_intelligence(db: Session) -> dict:
-    v_model = get_vision_damage_model()
-    base = v_model.baseline_metrics
-    trained = v_model.trained_metrics
+def _compute_live_cv_stats(db: Session, *, source: str = "all") -> dict:
+    q = db.query(CVInspection).join(Shipment, CVInspection.shipment_id == Shipment.shipment_id)
+    q = _apply_source_filter(q, source)
+    cv_rows = q.all()
 
-    cv_rows = db.query(CVInspection).all()
     total_dock = len(cv_rows)
     damaged_hold = sum(1 for r in cv_rows if r.condition_grade == "DAMAGED_HOLD")
     minor_scuff = sum(1 for r in cv_rows if r.condition_grade == "MINOR_SCUFF")
+    pass_count = sum(1 for r in cv_rows if r.condition_grade == "PASS")
+    format_counts: dict[str, int] = {}
+    for r in cv_rows:
+        fmt = r.image_format or "unknown"
+        format_counts[fmt] = format_counts.get(fmt, 0) + 1
+
     damaged_shipments = {r.shipment_id for r in cv_rows if r.condition_grade == "DAMAGED_HOLD"}
     auto_held = (
         db.query(SupervisorAuditLog.shipment_id)
@@ -382,11 +411,69 @@ def _evaluate_damage_intelligence(db: Session) -> dict:
         else 0
     )
 
+    verified_rows = [r for r in cv_rows if getattr(r, "verified_damaged", None) is not None]
+    live_metrics = None
+    if verified_rows:
+        ltp = lfp = ltn = lfn = 0
+        for r in verified_rows:
+            pred_dmg = r.condition_grade == "DAMAGED_HOLD" or (
+                r.damage_probability is not None and r.damage_probability >= 0.46
+            )
+            actual_dmg = bool(r.verified_damaged)
+            if pred_dmg and actual_dmg:
+                ltp += 1
+            elif pred_dmg and not actual_dmg:
+                lfp += 1
+            elif not pred_dmg and not actual_dmg:
+                ltn += 1
+            else:
+                lfn += 1
+        lprec = round(ltp / (ltp + lfp), 4) if (ltp + lfp) > 0 else 0.0
+        lrec = round(ltp / (ltp + lfn), 4) if (ltp + lfn) > 0 else 0.0
+        lfnr = round(lfn / (ltp + lfn), 4) if (ltp + lfn) > 0 else 0.0
+        live_metrics = {
+            "verified_count": len(verified_rows),
+            "tp": ltp,
+            "fp": lfp,
+            "tn": ltn,
+            "fn": lfn,
+            "precision": lprec,
+            "recall": lrec,
+            "false_negative_rate": lfnr,
+        }
+
+    return {
+        "total_dock": total_dock,
+        "damaged_hold": damaged_hold,
+        "minor_scuff": minor_scuff,
+        "pass_count": pass_count,
+        "auto_held": auto_held,
+        "format_counts": format_counts,
+        "verified_count": len(verified_rows),
+        "live_metrics": live_metrics,
+    }
+
+
+def _evaluate_damage_intelligence(db: Session, *, source: str = "all") -> dict:
+    v_model = get_vision_damage_model()
+    base = v_model.baseline_metrics
+    trained = v_model.trained_metrics
+    live = _compute_live_cv_stats(db, source=source)
+
     base_fnr = base.get("false_negative_rate")
     trained_fnr = trained.get("false_negative_rate")
     trained_cm = None
     if all(k in trained for k in ("tp", "fp", "tn", "fn")):
         trained_cm = {k: int(trained[k]) for k in ("tp", "fp", "tn", "fn")}
+
+    live_m = live["live_metrics"]
+    if live_m:
+        live_detail = (
+            f"{live['auto_held']} auto Hard Hold(s) · Verified n={live_m['verified_count']}: "
+            f"P {_fmt_rate(live_m['precision'])} · R {_fmt_rate(live_m['recall'])} · FNR {_fmt_rate(live_m['false_negative_rate'])}"
+        )
+    else:
+        live_detail = f"{live['auto_held']} parcel(s) automatically transitioned to HELD off dock (0 verified outcome labels yet)"
 
     return {
         "key": "damage_intelligence",
@@ -396,7 +483,7 @@ def _evaluate_damage_intelligence(db: Session) -> dict:
         "evidence_type": "CONTROLLED_CV_BENCHMARK",
         "sample_size": v_model.test_samples,
         "baseline_label": "Non-ML pixel heuristic rules (weighted brightness/darkness cutoff)",
-        "smartlm_label": "Trained RGB pixel Logistic Regression classifier + dock Hard Hold gate",
+        "smartlm_label": "Trained RGB pixel Logistic Regression classifier (PNG + JPEG) + dock Hard Hold gate",
         "headline_metric_label": "Damage Precision / Recall / False-Negative Rate (missed damage)",
         "headline_baseline_value": (
             f"P {_fmt_rate(base.get('precision'))} · R {_fmt_rate(base.get('recall'))} · FNR {_fmt_rate(base_fnr)}"
@@ -406,7 +493,7 @@ def _evaluate_damage_intelligence(db: Session) -> dict:
         ),
         "headline_delta_note": (
             f"Evaluated on {v_model.test_samples} held-out labeled PNG captures; "
-            f"{total_dock} live dock capture(s) recorded ({auto_held} auto Hard Holds)."
+            f"{live['total_dock']} dock capture(s) recorded ({live['auto_held']} auto Hard Holds, {live['verified_count']} verified)."
         ),
         "comparison_rows": [
             {
@@ -428,15 +515,15 @@ def _evaluate_damage_intelligence(db: Session) -> dict:
                 "detail": "Missed damaged parcels allowed toward dispatch without inspection",
             },
             {
-                "metric": "Live dock CV inspections recorded (Hub DB)",
+                "metric": "Live dock CV inspections recorded (PNG + JPEG)",
                 "baseline": "0 automated Hard Holds",
-                "smartlm": f"{total_dock} inspected · {damaged_hold} DAMAGED_HOLD · {minor_scuff} MINOR_SCUFF",
-                "detail": f"{auto_held} parcel(s) automatically transitioned to HELD off dock",
+                "smartlm": f"{live['total_dock']} inspected · {live['damaged_hold']} DAMAGED_HOLD · {live['minor_scuff']} MINOR_SCUFF",
+                "detail": live_detail,
             },
         ],
         "confusion_matrix": trained_cm,
         "limitation_note": (
-            f"{v_model.dataset_note}. Live dock CVInspection counts are separated cleanly because production dock uploads do not yet have independent post-delivery defect verification."
+            f"{v_model.dataset_note}. Now decodes both PNG and baseline JPEG captures; live dock metrics track verified post-delivery defect confirmations separately from controlled synthetic images."
         ),
     }
 
@@ -634,27 +721,36 @@ def _evaluate_aging_sla_balance(
     }
 
 
-def evaluate_outcome_scorecard(db: Session, *, mode: str = "hybrid") -> dict:
-    """Evaluate SmartLM vs conventional baselines across all 6 problem areas from stored DB records."""
+def evaluate_outcome_scorecard(
+    db: Session,
+    *,
+    mode: str = "hybrid",
+    source: str = "all",
+) -> dict:
+    """Evaluate SmartLM vs conventional baselines across all 6 problem areas scoped by data source."""
     clean_mode = "rule" if mode.strip().lower() == "rule" else "hybrid"
+    clean_source = _normalize_source(source)
     today = get_today()
 
-    completed, _train_slice, test_slice = _load_completed_chronological(db)
+    completed, _train_slice, test_slice = _load_completed_chronological(db, source=clean_source)
     delivery_model = get_delivery_model(db) if clean_mode == "hybrid" else None
     rto_model = get_rto_model(db) if clean_mode == "hybrid" else None
-    active_evals = evaluate_active_shipments_snapshot(db, mode=clean_mode)
+    all_active = evaluate_active_shipments_snapshot(db, mode=clean_mode)
+    active_evals = [(s, ev) for s, ev in all_active if _matches_source(s, clean_source)]
 
     modules = [
         _evaluate_premature_delivery(completed, active_evals),
         _evaluate_customer_availability(test_slice, delivery_model, clean_mode),
         _evaluate_rto_prevention(test_slice, rto_model, clean_mode),
-        _evaluate_damage_intelligence(db),
+        _evaluate_damage_intelligence(db, source=clean_source),
         _evaluate_multi_piece_integrity(db, active_evals),
         _evaluate_aging_sla_balance(completed, active_evals, today),
     ]
 
-    total_attempts = db.query(DeliveryAttempt).count()
-    dock_cv_count = db.query(CVInspection).count()
+    att_q = db.query(DeliveryAttempt).join(Shipment, DeliveryAttempt.shipment_id == Shipment.shipment_id)
+    total_attempts = _apply_source_filter(att_q, clean_source).count()
+    cv_q = db.query(CVInspection).join(Shipment, CVInspection.shipment_id == Shipment.shipment_id)
+    dock_cv_count = _apply_source_filter(cv_q, clean_source).count()
     audit_gate_count = (
         db.query(SupervisorAuditLog)
         .filter(
@@ -669,14 +765,15 @@ def evaluate_outcome_scorecard(db: Session, *, mode: str = "hybrid") -> dict:
         "generated_at": get_now().isoformat(),
         "business_date": today.isoformat(),
         "scorer_mode": clean_mode,
+        "source_cohort": clean_source,
         "methodology": {
             "baseline_definition": (
                 "Conventional always-attempt-on-arrival hub workflow: no early consent hold, no weekday schedule/probability gate, "
                 "no pre-OFD RTO classifier, heuristic pixel rules, master-AWB-only manifest, and SLA-blind holds."
             ),
             "integrity_standard": (
-                "All numbers are calculated directly from stored DeliveryAttempt labels, chronological 80/20 held-out shipments, "
-                "held-out 60-PNG CV classification splits, and persisted DB/audit gate events. No synthetic rupee savings or fabricated lifts."
+                f"Scoped strictly to '{clean_source}' cohort. All numbers are computed directly from stored DeliveryAttempt labels, "
+                "chronological 80/20 held-out shipments, held-out PNG CV splits, live verified dock captures, and persisted hub gate events."
             ),
             "dataset_counts": {
                 "historical_completed_shipments": len(completed),
@@ -688,4 +785,154 @@ def evaluate_outcome_scorecard(db: Session, *, mode: str = "hybrid") -> dict:
             },
         },
         "modules": modules,
+    }
+
+
+def build_validation_report(
+    db: Session,
+    *,
+    mode: str = "hybrid",
+    source: str = "all",
+) -> dict:
+    """Build Milestone 5 Real-World Validation diagnostic across Workstreams A, B, C, and D."""
+    clean_mode = "rule" if mode.strip().lower() == "rule" else "hybrid"
+    clean_source = _normalize_source(source)
+
+    # Workstream A: Schema Completeness & Consistency Audit
+    ship_q = _apply_source_filter(
+        db.query(Shipment).options(joinedload(Shipment.customer), joinedload(Shipment.attempts)),
+        clean_source,
+    )
+    shipments = ship_q.all()
+    n_ship = len(shipments)
+
+    source_breakdown: dict[str, int] = {}
+    cov_counts = {
+        "promised_date": 0,
+        "sla_deadline": 0,
+        "hub_arrival_date": 0,
+        "weight_kg_nonzero": 0,
+        "valid_pincode": 0,
+        "explicit_early_consent": 0,
+        "commercial_segment_mapped": 0,
+        "has_delivery_attempts": 0,
+    }
+    inconsistencies = {
+        "sla_before_promised": 0,
+        "arrival_after_sla": 0,
+        "default_pincode_000000": 0,
+        "unknown_early_consent": 0,
+        "nonpositive_weight": 0,
+    }
+
+    for s in shipments:
+        src_key = s.external_source or "synthetic"
+        source_breakdown[src_key] = source_breakdown.get(src_key, 0) + 1
+        c = s.customer
+
+        if s.promised_date:
+            cov_counts["promised_date"] += 1
+        if s.sla_deadline:
+            cov_counts["sla_deadline"] += 1
+        if s.hub_arrival_date:
+            cov_counts["hub_arrival_date"] += 1
+        if s.sla_deadline and s.promised_date and s.sla_deadline < s.promised_date:
+            inconsistencies["sla_before_promised"] += 1
+        if s.hub_arrival_date and s.sla_deadline and s.hub_arrival_date > s.sla_deadline:
+            inconsistencies["arrival_after_sla"] += 1
+
+        if float(s.weight_kg or 0.0) > 0:
+            cov_counts["weight_kg_nonzero"] += 1
+        else:
+            inconsistencies["nonpositive_weight"] += 1
+
+        if c and c.pincode and c.pincode != "000000":
+            cov_counts["valid_pincode"] += 1
+        else:
+            inconsistencies["default_pincode_000000"] += 1
+
+        if c and c.accepts_early_delivery in {"yes", "no"}:
+            cov_counts["explicit_early_consent"] += 1
+        else:
+            inconsistencies["unknown_early_consent"] += 1
+
+        if c and c.customer_type in {"B2B", "B2BC", "B2BR", "B2BRC"}:
+            cov_counts["commercial_segment_mapped"] += 1
+        if len(s.attempts) > 0:
+            cov_counts["has_delivery_attempts"] += 1
+
+    field_coverage = [
+        {
+            "field": field,
+            "present": cnt,
+            "total": n_ship,
+            "coverage_pct": _pct(cnt, n_ship) if n_ship > 0 else None,
+        }
+        for field, cnt in cov_counts.items()
+    ]
+
+    # Workstream B: RTO Calibration & Operational Intervention Window
+    completed, _tr, test_slice = _load_completed_chronological(db, source=clean_source)
+    rto_model = get_rto_model(db)
+    scorecard = evaluate_outcome_scorecard(db, mode=clean_mode, source=clean_source)
+    rto_mod = next(m for m in scorecard["modules"] if m["key"] == "rto_prevention")
+
+    rto_with_prior = 0
+    rto_single_attempt = 0
+    flagged_with_prior = 0
+    flagged_pre_first = 0
+    for s in test_slice:
+        if s.lifecycle_state != "RTO" or not s.customer:
+            continue
+        ordered_att = sorted(s.attempts, key=lambda a: a.attempt_date)
+        prior_att = ordered_att[:-1] if len(ordered_att) > 1 else []
+        target_day = ordered_att[-1].attempt_date if ordered_att else s.promised_date
+        prob = score_rto_probability_for_attempts(rto_model, s, s.customer, target_day, prior_att)
+        is_flagged = prob >= rto_model.decision_threshold
+        if prior_att:
+            rto_with_prior += 1
+            if is_flagged:
+                flagged_with_prior += 1
+        else:
+            rto_single_attempt += 1
+            if is_flagged:
+                flagged_pre_first += 1
+
+    # Workstream C: Damage CV Validation (Controlled + Live PNG/JPEG Verified)
+    v_model = get_vision_damage_model()
+    live_cv = _compute_live_cv_stats(db, source=clean_source)
+
+    return {
+        "generated_at": get_now().isoformat(),
+        "scorer_mode": clean_mode,
+        "source_cohort": clean_source,
+        "workstream_a_schema_audit": {
+            "total_shipments": n_ship,
+            "completed_shipments": len(completed),
+            "source_breakdown": source_breakdown,
+            "field_coverage": field_coverage,
+            "inconsistencies": inconsistencies,
+        },
+        "workstream_b_rto_validation": {
+            "holdout_count": len(test_slice),
+            "model_mode": rto_model.mode,
+            "decision_threshold": rto_model.decision_threshold,
+            "roc_auc": rto_model.roc_auc,
+            "confusion_matrix": rto_mod["confusion_matrix"],
+            "calibration": rto_model.calibration,
+            "feasibility": {
+                "rto_with_prior_failed_attempts": rto_with_prior,
+                "flagged_with_prior_attempts": flagged_with_prior,
+                "rto_single_final_attempt_only": rto_single_attempt,
+                "flagged_pre_first_attempt": flagged_pre_first,
+            },
+        },
+        "workstream_c_damage_validation": {
+            "supported_formats": ["png", "jpeg (baseline SOF0)"],
+            "benchmark_dataset": v_model.dataset_note,
+            "baseline_metrics": v_model.baseline_metrics,
+            "trained_metrics": v_model.trained_metrics,
+            "live_dock_summary": live_cv,
+        },
+        "workstream_d_scorecard": scorecard,
     }

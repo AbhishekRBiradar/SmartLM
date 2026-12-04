@@ -9,7 +9,7 @@ import {
   ShieldCheck,
   TrendingUp,
 } from 'lucide-react'
-import { getOutcomeScorecard } from '../api'
+import { getValidationReport } from '../api'
 import { AnimatedNumber } from '../components/AnimatedNumber'
 import type { ScorecardModule } from '../types'
 import { Metric } from './Dashboard'
@@ -26,7 +26,7 @@ function evidenceLabel(evidenceType: string): string {
     case 'HISTORICAL_LABELED_OUTCOMES':
       return 'LABELED HOLDOUT OUTCOMES'
     case 'CONTROLLED_CV_BENCHMARK':
-      return 'CONTROLLED PNG BENCHMARK + DOCK LOG'
+      return 'CONTROLLED BENCHMARK + DOCK LOG'
     case 'OBSERVED_HUB_GATES':
       return 'OBSERVED DB & AUDIT GATES'
     case 'COUNTERFACTUAL_POLICY_REPLAY':
@@ -38,34 +38,65 @@ function evidenceLabel(evidenceType: string): string {
 
 export default function OutcomeScorecardPage() {
   const [mode, setMode] = useState<'hybrid' | 'rule'>('hybrid')
+  const [source, setSource] = useState<'all' | 'external' | 'synthetic'>('all')
   const [selectedKey, setSelectedKey] = useState<string>('ALL')
+  const [showDiagnostics, setShowDiagnostics] = useState(true)
 
-  const scorecardQ = useQuery({
-    queryKey: ['outcomeScorecard', mode],
-    queryFn: () => getOutcomeScorecard(mode),
+  const reportQ = useQuery({
+    queryKey: ['validationReport', mode, source],
+    queryFn: () => getValidationReport(mode, source),
     staleTime: 15_000,
   })
 
-  const data = scorecardQ.data
+  const report = reportQ.data
+  const data = report?.workstream_d_scorecard
   const counts = data?.methodology.dataset_counts
   const modules = data?.modules ?? []
   const visibleModules =
     selectedKey === 'ALL' ? modules : modules.filter((m) => m.key === selectedKey)
 
+  const wsA = report?.workstream_a_schema_audit
+  const wsB = report?.workstream_b_rto_validation
+  const wsC = report?.workstream_c_damage_validation
+
   return (
     <div className="page">
       <div className="heading">
         <div>
-          <small className="eyebrow">MILESTONE 1 · INTELLIGENCE OUTCOME EVALUATION</small>
+          <small className="eyebrow">MILESTONES 1 &amp; 5 · INTELLIGENCE OUTCOME &amp; REAL-DATA VALIDATION</small>
           <h1>Outcome Scorecard</h1>
           <p>
             Quantitative comparison of SmartLM against conventional always-attempt-on-arrival
-            dispatch across all six problem areas, calculated from stored outcomes, chronological
-            holdouts, and controlled benchmarks.
+            dispatch across all six problem areas, scoped cleanly between synthetic and external
+            carrier cohorts.
           </p>
         </div>
 
         <div className="head-actions">
+          <div className="pills">
+            <button
+              type="button"
+              className={source === 'all' ? 'pill active' : 'pill'}
+              onClick={() => setSource('all')}
+            >
+              All Data
+            </button>
+            <button
+              type="button"
+              className={source === 'external' ? 'pill active' : 'pill'}
+              onClick={() => setSource('external')}
+            >
+              Imported Carrier Only
+            </button>
+            <button
+              type="button"
+              className={source === 'synthetic' ? 'pill active' : 'pill'}
+              onClick={() => setSource('synthetic')}
+            >
+              Synthetic Demo
+            </button>
+          </div>
+
           <div className="pills">
             <button
               type="button"
@@ -86,8 +117,8 @@ export default function OutcomeScorecardPage() {
           <button
             type="button"
             className="btn"
-            onClick={() => scorecardQ.refetch()}
-            disabled={scorecardQ.isFetching}
+            onClick={() => reportQ.refetch()}
+            disabled={reportQ.isFetching}
           >
             <RefreshCw size={14} /> Re-evaluate
           </button>
@@ -98,11 +129,11 @@ export default function OutcomeScorecardPage() {
         </div>
       </div>
 
-      {scorecardQ.error && (
-        <div className="error">{(scorecardQ.error as Error).message}</div>
+      {reportQ.error && (
+        <div className="error">{(reportQ.error as Error).message}</div>
       )}
 
-      {data && (
+      {data && report && (
         <>
           <div className="panel scorecard-honesty-banner">
             <div className="scorecard-honesty-grid">
@@ -111,7 +142,7 @@ export default function OutcomeScorecardPage() {
                 <p>{data.methodology.baseline_definition}</p>
               </div>
               <div>
-                <small className="eyebrow">MEASUREMENT_DISCIPLINE</small>
+                <small className="eyebrow">MEASUREMENT_DISCIPLINE · COHORT: {source.toUpperCase()}</small>
                 <p>{data.methodology.integrity_standard}</p>
               </div>
             </div>
@@ -121,7 +152,7 @@ export default function OutcomeScorecardPage() {
             <Metric
               label="Completed shipments"
               value={<AnimatedNumber value={counts?.historical_completed_shipments ?? 0} />}
-              note={`${counts?.historical_holdout_shipments ?? 0} in 20% chronological holdout`}
+              note={`${counts?.historical_holdout_shipments ?? 0} in holdout (${source})`}
               icon={Package}
               tone="teal"
             />
@@ -146,7 +177,7 @@ export default function OutcomeScorecardPage() {
                   value={(counts?.dock_cv_inspections ?? 0) + (counts?.audit_gate_events ?? 0)}
                 />
               }
-              note={`${counts?.dock_cv_inspections ?? 0} CV scans · ${counts?.audit_gate_events ?? 0} audit gate events`}
+              note={`${counts?.dock_cv_inspections ?? 0} CV scans (${wsC?.live_dock_summary.verified_count ?? 0} verified)`}
               icon={ShieldCheck}
               tone="amber"
             />
@@ -172,7 +203,164 @@ export default function OutcomeScorecardPage() {
                 </button>
               ))}
             </div>
+            <button
+              type="button"
+              className={showDiagnostics ? 'pill active' : 'pill'}
+              onClick={() => setShowDiagnostics((v) => !v)}
+            >
+              Workstreams A–C Audit
+            </button>
           </div>
+
+          {showDiagnostics && wsA && wsB && wsC && (
+            <div className="scorecard-details-list" style={{ marginBottom: 18 }}>
+              <section className="panel scorecard-detail-card">
+                <div className="scorecard-detail-head">
+                  <div>
+                    <small className="eyebrow">WORKSTREAM A · SCHEMA COMPLETENESS &amp; DATA QUALITY ({wsA.total_shipments} SHIPMENTS)</small>
+                    <h2>Carrier Field Coverage &amp; Inconsistencies</h2>
+                  </div>
+                  <div className="inline-controls">
+                    {Object.entries(wsA.source_breakdown).map(([srcKey, cnt]) => (
+                      <span key={srcKey} className="mono-chip">
+                        {srcKey}: {cnt}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="tablebox scorecard-table-wrap">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>CRITICAL FIELD</th>
+                        <th>PRESENT / TOTAL</th>
+                        <th>COVERAGE %</th>
+                        <th>DATA CONSISTENCY CHECKS</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {wsA.field_coverage.map((fc, idx) => {
+                        const incEntries = Object.entries(wsA.inconsistencies)
+                        const inc = incEntries[idx]
+                        return (
+                          <tr key={fc.field}>
+                            <td className="mono">{fc.field}</td>
+                            <td className="mono">
+                              {fc.present} / {fc.total}
+                            </td>
+                            <td className="mono">
+                              {fc.coverage_pct !== null ? `${fc.coverage_pct}%` : 'N/A (0)'}
+                            </td>
+                            <td className="mono">
+                              {inc ? `${inc[0]}: ${inc[1]}` : '—'}
+                            </td>
+                          </tr>
+                        )
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </section>
+
+              <div className="scorecard-honesty-grid">
+                <section className="panel scorecard-detail-card">
+                  <div>
+                    <small className="eyebrow">WORKSTREAM B · RTO CALIBRATION &amp; FEASIBILITY</small>
+                    <h2>Pre-Dispatch vs Retry Intervention Window</h2>
+                  </div>
+                  <div className="mix-grid">
+                    <div className="mix-cell">
+                      <small>PRIOR ATTEMPTS (&gt;=2 ATT)</small>
+                      <b>
+                        {wsB.feasibility.flagged_with_prior_attempts} /{' '}
+                        {wsB.feasibility.rto_with_prior_failed_attempts}
+                      </b>
+                      <small className="mono">Caught between retries</small>
+                    </div>
+                    <div className="mix-cell">
+                      <small>SINGLE-ATTEMPT RTOs</small>
+                      <b>
+                        {wsB.feasibility.flagged_pre_first_attempt} /{' '}
+                        {wsB.feasibility.rto_single_final_attempt_only}
+                      </b>
+                      <small className="mono">Pre-1st-attempt COD/risk catch</small>
+                    </div>
+                  </div>
+                  {wsB.calibration.length > 0 && (
+                    <div className="tablebox">
+                      <table>
+                        <thead>
+                          <tr>
+                            <th>RISK BUCKET</th>
+                            <th>COUNT</th>
+                            <th>PREDICTED %</th>
+                            <th>ACTUAL RTO %</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {wsB.calibration.map((b) => (
+                            <tr key={b.bucket}>
+                              <td className="mono">{b.bucket}</td>
+                              <td className="mono">{b.count}</td>
+                              <td className="mono">{b.predicted_pct}%</td>
+                              <td className="mono">{b.actual_pct}%</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </section>
+
+                <section className="panel scorecard-detail-card">
+                  <div>
+                    <small className="eyebrow">WORKSTREAM C · DAMAGE CV FORMATS &amp; LIVE VERIFIED FNR</small>
+                    <h2>PNG + Baseline JPEG Dock Verification</h2>
+                  </div>
+                  <div className="inline-controls">
+                    {wsC.supported_formats.map((fmt) => (
+                      <span key={fmt} className="mono-chip">
+                        Supported: {fmt}
+                      </span>
+                    ))}
+                    {Object.entries(wsC.live_dock_summary.format_counts).map(([fmt, cnt]) => (
+                      <span key={fmt} className="mono-chip">
+                        Stored {fmt}: {cnt}
+                      </span>
+                    ))}
+                  </div>
+                  {wsC.live_dock_summary.live_metrics ? (
+                    <div className="scorecard-cm-strip">
+                      <div className="scorecard-cm-cell good">
+                        <small>VERIFIED PRECISION</small>
+                        <b>{Math.round(wsC.live_dock_summary.live_metrics.precision * 100)}%</b>
+                      </div>
+                      <div className="scorecard-cm-cell good">
+                        <small>VERIFIED RECALL</small>
+                        <b>{Math.round(wsC.live_dock_summary.live_metrics.recall * 100)}%</b>
+                      </div>
+                      <div className="scorecard-cm-cell bad">
+                        <small>LIVE FNR (MISSED)</small>
+                        <b>{Math.round(wsC.live_dock_summary.live_metrics.false_negative_rate * 100)}%</b>
+                      </div>
+                      <div className="scorecard-cm-cell age mid">
+                        <small>VERIFIED n</small>
+                        <b>{wsC.live_dock_summary.live_metrics.verified_count}</b>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="scorecard-limitation">
+                      <AlertTriangle size={14} />
+                      <span>
+                        0 live dock captures verified yet ({wsC.live_dock_summary.total_dock} uploaded). Verify dock photos in Analytics &amp; ML → Advanced Ops to measure real-photo Precision, Recall, and False-Negative Rate.
+                      </span>
+                    </div>
+                  )}
+                </section>
+              </div>
+            </div>
+          )}
 
           <div className="scorecard-summary-grid">
             {modules.map((m) => (
@@ -278,8 +466,8 @@ export default function OutcomeScorecardPage() {
         </>
       )}
 
-      {scorecardQ.isLoading && (
-        <div className="empty">Evaluating all six intelligence areas from stored records…</div>
+      {reportQ.isLoading && (
+        <div className="empty">Evaluating validation workstreams &amp; outcome scorecard…</div>
       )}
     </div>
   )
