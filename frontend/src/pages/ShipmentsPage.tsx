@@ -128,7 +128,7 @@ export default function ShipmentsPage() {
             className="btn"
             onClick={() => setShowCsvModal(true)}
           >
-            <FileSpreadsheet size={15} /> Delhivery CSV Sync
+            <FileSpreadsheet size={15} /> Excel / CSV &amp; API Sync
           </button>
           {canSupervise && (
             <button

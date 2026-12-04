@@ -1,25 +1,34 @@
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import Response
 from sqlalchemy.orm import Session
 from app.database import get_db
 from app.models import User
-from app.schemas import DelhiveryCsvImportRequest, DelhiveryCsvImportResult
+from app.schemas import (
+    DelhiveryCsvImportRequest,
+    DelhiveryCsvImportResult,
+    ExternalEvaluateRequest,
+    ExternalEvaluateResponse,
+    SheetImportRequest,
+)
 from app.services.auth import get_current_user, require_roles
 from app.services.delhivery_csv import (
     DELHIVERY_COLUMNS,
     export_delhivery_csv,
+    export_sheet_template_xlsx,
     import_delhivery_csv,
+    import_spreadsheet,
 )
+from app.services.external_api import evaluate_external_shipments
 
-router = APIRouter(prefix="/integrations/delhivery", tags=["delhivery-csv"])
+router = APIRouter(prefix="/integrations", tags=["integrations"])
 
 
-@router.get("/columns")
+@router.get("/delhivery/columns")
 def get_delhivery_columns(_: User = Depends(get_current_user)):
     return {"count": len(DELHIVERY_COLUMNS), "columns": list(DELHIVERY_COLUMNS)}
 
 
-@router.post("/import", response_model=DelhiveryCsvImportResult)
+@router.post("/delhivery/import", response_model=DelhiveryCsvImportResult)
 def import_delhivery(
     payload: DelhiveryCsvImportRequest,
     current_user: User = Depends(require_roles("supervisor", "admin")),
@@ -34,7 +43,7 @@ def import_delhivery(
     )
 
 
-@router.get("/export")
+@router.get("/delhivery/export")
 def export_delhivery(
     batch_id: str | None = None,
     state: str | None = None,
@@ -61,4 +70,51 @@ def export_delhivery(
         content=csv_body,
         media_type="text/csv; charset=utf-8",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@router.post("/sheets/import", response_model=DelhiveryCsvImportResult)
+def import_carrier_sheet(
+    payload: SheetImportRequest,
+    current_user: User = Depends(require_roles("supervisor", "admin")),
+    db: Session = Depends(get_db),
+):
+    return import_spreadsheet(
+        db,
+        filename=payload.filename,
+        csv_text=payload.csv_text,
+        content_base64=payload.content_base64,
+        actor=current_user.username,
+        auto_assign_batches=payload.auto_assign_batches,
+    )
+
+
+@router.get("/sheets/template.xlsx")
+def download_sheet_template_xlsx(_: User = Depends(get_current_user)):
+    xlsx_bytes = export_sheet_template_xlsx()
+    return Response(
+        content=xlsx_bytes,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": 'attachment; filename="smartlm_carrier_template.xlsx"'},
+    )
+
+
+@router.post("/v1/evaluate", response_model=ExternalEvaluateResponse)
+def evaluate_external_api(
+    payload: ExternalEvaluateRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    if payload.persist and current_user.role not in {"supervisor", "admin"}:
+        raise HTTPException(
+            status_code=403,
+            detail="Supervisor or Admin role required when persist=true",
+        )
+    return evaluate_external_shipments(
+        db,
+        items=payload.shipments,
+        mode=payload.mode,
+        target_date=payload.target_date,
+        persist=payload.persist,
+        actor=current_user.username,
     )

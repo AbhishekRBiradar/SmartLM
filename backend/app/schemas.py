@@ -520,3 +520,82 @@ class OutcomeScorecardOut(BaseModel):
     scorer_mode: str
     methodology: ScorecardMethodologyOut
     modules: list[ScorecardModuleOut]
+
+
+class SheetImportRequest(BaseModel):
+    filename: str = "shipments.xlsx"
+    csv_text: str | None = None
+    content_base64: str | None = None
+    auto_assign_batches: bool = True
+
+
+class ExternalAttemptIn(BaseModel):
+    outcome: str = Field(default="customer_unavailable", max_length=40)
+    attempt_date: date | None = None
+    failure_reason: str | None = Field(default=None, max_length=80)
+
+
+class ExternalShipmentIn(BaseModel):
+    shipment_id: str | None = Field(default=None, max_length=36)
+    master_awb: str = Field(min_length=2, max_length=40)
+    order_id: str | None = Field(default=None, max_length=40)
+    customer_id: str | None = Field(default=None, max_length=36)
+    customer_name: str = Field(default="External Consignee", max_length=120)
+    customer_type: str = Field(default="B2C", max_length=16)
+    pincode: str = Field(default="560001", max_length=12)
+    receiving_days: list[int] | None = None
+    accepts_early_delivery: str = Field(default="unknown", max_length=12)
+    sunday_delivery_allowed: bool | None = None
+    accepts_heavy_deliveries: bool = True
+    promised_date: date | None = None
+    sla_deadline: date | None = None
+    hub_arrival_date: date | None = None
+    payment_mode: str = Field(default="prepaid", max_length=12)
+    cod_amount: int = Field(default=0, ge=0)
+    order_value: int = Field(default=500, ge=0)
+    weight_kg: float = Field(default=1.5, ge=0.05)
+    shipment_size: str = Field(default="medium", max_length=16)
+    shipment_type: str = Field(default="standard", max_length=24)
+    expected_box_count: int = Field(default=1, ge=1, le=200)
+    scanned_box_count: int | None = Field(default=None, ge=0)
+    split_authorized: bool = False
+    lifecycle_state: str = Field(default="AT_HUB", max_length=30)
+    confirmed_delivery_date: date | None = None
+    prior_attempts: list[ExternalAttemptIn] = Field(default_factory=list)
+    cv_condition_grade: str | None = Field(default=None, max_length=24)
+    cv_damage_probability: float | None = Field(default=None, ge=0.0, le=1.0)
+    cv_flags: list[str] = Field(default_factory=list)
+
+
+class ExternalEvaluateRequest(BaseModel):
+    mode: str = "hybrid"
+    target_date: date | None = None
+    persist: bool = False
+    shipments: list[ExternalShipmentIn] = Field(min_length=1, max_length=100)
+
+
+class ExternalDecisionOut(BaseModel):
+    shipment_id: str
+    master_awb: str
+    persisted: bool
+    readiness_score: int
+    urgency: str
+    predicted_probability: float | None
+    rto_probability: float | None = None
+    rto_risk_tier: str | None = None
+    action: str
+    reason_codes: list[str]
+    decision_summary: str
+    hold_until: date | None = None
+    aging_category: str
+    scorer_type: str
+    evidence: dict
+
+
+class ExternalEvaluateResponse(BaseModel):
+    evaluated_at: str
+    evaluation_date: str
+    scorer_mode: str
+    persisted: bool
+    count: int
+    decisions: list[ExternalDecisionOut]

@@ -12,6 +12,7 @@ import type {
   CustomerContact,
   CustomerOption,
   DelhiveryImportResult,
+  ExternalEvaluateResponse,
   OutcomeScorecard,
   Recommendation,
   ShapExplanation,
@@ -335,6 +336,30 @@ export const importDelhiveryCsv = (payload: {
   auto_assign_batches: boolean
 }) =>
   request<DelhiveryImportResult>('/integrations/delhivery/import', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+
+export const importCarrierSheet = (payload: {
+  filename: string
+  csv_text?: string
+  content_base64?: string
+  auto_assign_batches: boolean
+}) =>
+  request<DelhiveryImportResult>('/integrations/sheets/import', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+
+export const getSheetTemplateXlsxPath = (): string => '/integrations/sheets/template.xlsx'
+
+export const evaluateExternalApi = (payload: {
+  mode: 'hybrid' | 'rule'
+  target_date?: string
+  persist: boolean
+  shipments: Array<Record<string, unknown>>
+}) =>
+  request<ExternalEvaluateResponse>('/integrations/v1/evaluate', {
     method: 'POST',
     body: JSON.stringify(payload),
   })

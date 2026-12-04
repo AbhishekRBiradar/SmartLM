@@ -20,6 +20,7 @@ from app.models import (
 from app.services.audit import record_audit
 from app.services.ops_metadata import build_ops_metadata
 from app.services.state_machine import ACTIVE_HUB_STATES, DISPATCHED_STATES
+from app.services.xlsx_parser import build_minimal_xlsx_bytes, decode_base64_payload, parse_xlsx_rows
 
 DELHIVERY_COLUMNS: tuple[str, ...] = (
     "Waybill",
@@ -146,6 +147,82 @@ _NORM_HEADER_MAP: dict[str, str] = {
 }
 _NORM_HEADER_MAP["longitude"] = "Lonitude"
 
+_GENERIC_ALIAS_MAP: dict[str, str] = {
+    "awb": "Waybill",
+    "awb number": "Waybill",
+    "awb no": "Waybill",
+    "waybill no": "Waybill",
+    "waybill number": "Waybill",
+    "tracking id": "Waybill",
+    "tracking number": "Waybill",
+    "child awb": "Waybill",
+    "master awb": "Master waybill number",
+    "master_awb": "Master waybill number",
+    "master waybill": "Master waybill number",
+    "parent awb": "Master waybill number",
+    "consignee": "Client",
+    "customer": "Client",
+    "customer name": "Client",
+    "receiver": "Client",
+    "pincode": "PIN",
+    "pin code": "PIN",
+    "postal code": "PIN",
+    "zip": "PIN",
+    "promise date": "Client Promise Date",
+    "promised date": "Client Promise Date",
+    "promised_date": "Client Promise Date",
+    "edd": "Client Promise Date",
+    "delivery date": "Client Promise Date",
+    "sla": "Internal Promise",
+    "sla date": "Internal Promise",
+    "sla deadline": "Internal Promise",
+    "sla_deadline": "Internal Promise",
+    "arrival date": "Incoming date",
+    "hub arrival": "Incoming date",
+    "hub arrival date": "Incoming date",
+    "hub_arrival_date": "Incoming date",
+    "payment mode": "Payment Type",
+    "payment_mode": "Payment Type",
+    "pay mode": "Payment Type",
+    "cod": "COD Amount",
+    "cod amt": "COD Amount",
+    "cod_amount": "COD Amount",
+    "order value": "Amount",
+    "order_value": "Amount",
+    "invoice value": "Amount",
+    "weight kg": "Weight",
+    "weight_kg": "Weight",
+    "weight (kg)": "Weight",
+    "dead weight": "Weight",
+    "boxes": "MPS Count",
+    "box count": "MPS Count",
+    "expected_box_count": "MPS Count",
+    "piece count": "MPS Count",
+    "pieces": "MPS Count",
+    "order id": "Order #",
+    "order_id": "Order #",
+    "order no": "Order #",
+    "reference no": "Order #",
+    "status": "Current Status",
+    "lifecycle state": "Current Status",
+    "lifecycle_state": "Current Status",
+    "customer type": "Type",
+    "customer_type": "Type",
+    "segment": "Type",
+    "batch": "Dispatch Num",
+    "batch id": "Dispatch Num",
+    "dispatch_batch_id": "Dispatch Num",
+    "bag seal": "Bag seal no",
+    "seal no": "Bag seal no",
+    "bag_seal_no": "Bag seal no",
+    "attempts": "Attempt Count",
+    "attempt_count": "Attempt Count",
+}
+
+for _alias, _canon in _GENERIC_ALIAS_MAP.items():
+    _NORM_HEADER_MAP.setdefault(_alias, _canon)
+    _NORM_HEADER_MAP.setdefault(_alias.replace("_", " "), _canon)
+
 
 _EMPTY_TOKENS = {"", "none", "null", "nan", "n/a", "na", "-"}
 _SCI_NOTATION_RE = re.compile(r"^\d+(?:\.\d+)?[eE][+\-]?\d+$")
@@ -190,6 +267,10 @@ def _parse_date(raw: str | None) -> date | None:
     val = _clean_cell(raw)
     if not val:
         return None
+    if re.fullmatch(r"\d{5}(?:\.\d+)?", val):
+        serial = int(float(val))
+        if 35000 <= serial <= 65000:
+            return date(1899, 12, 30) + timedelta(days=serial)
     val = val.split("T")[0].split(" ")[0].strip()
     for fmt in ("%Y-%m-%d", "%m/%d/%Y", "%d-%m-%Y", "%d/%m/%Y", "%Y/%m/%d", "%d-%b-%Y", "%d-%b-%y", "%m-%d-%Y"):
         try:
@@ -269,7 +350,7 @@ def _derive_lifecycle_state(row: dict[str, str]) -> str:
         or re.search(r"\b(?:rto|hold|held|cancel|canceled|cancelled)\b", status_text)
     ):
         return "HELD"
-    if re.search(r"\b(?:block|blocked)\b", status_text):
+    if "dispatch_blocked" in status_text or re.search(r"\b(?:block|blocked)\b", status_text):
         return "DISPATCH_BLOCKED"
     return "AT_HUB"
 
@@ -342,41 +423,45 @@ def _ensure_batch(db: Session, raw_batch: str, row: dict[str, str], default_date
     return batch
 
 
-def import_delhivery_csv(
-    db: Session,
-    *,
-    csv_text: str,
-    filename: str = "delhivery.csv",
-    actor: str = "supervisor",
-    auto_assign_batches: bool = True,
-) -> dict:
-    """Parse a Delhivery CSV/TSV export, group MPS rows by Master waybill, and upsert into SmartLM."""
+def _parse_csv_rows(csv_text: str) -> list[dict[str, str]]:
     cleaned = csv_text.lstrip("\ufeff").strip()
     if not cleaned:
-        raise HTTPException(status_code=400, detail="Uploaded CSV text is empty")
-
+        raise HTTPException(status_code=400, detail="Uploaded sheet text is empty")
     delimiter = _detect_delimiter(cleaned)
     reader = csv.DictReader(io.StringIO(cleaned), delimiter=delimiter)
     if not reader.fieldnames:
-        raise HTTPException(status_code=400, detail="CSV header row is missing")
+        raise HTTPException(status_code=400, detail="Spreadsheet header row is missing")
+    return [dict(raw_row) for raw_row in reader]
 
+
+def _import_normalized_rows(
+    db: Session,
+    *,
+    raw_rows: list[dict],
+    filename: str,
+    actor: str = "supervisor",
+    auto_assign_batches: bool = True,
+    source_tag: str = "delhivery_csv",
+    audit_action: str = "DELHIVERY_CSV_IMPORT",
+) -> dict:
+    """Normalize generic/Delhivery row dicts, group MPS rows by Master waybill, and upsert into SmartLM."""
     rows: list[dict[str, str]] = []
     warnings: list[str] = []
-    for idx, raw_row in enumerate(reader, start=2):
+    for idx, raw_row in enumerate(raw_rows, start=2):
         norm = _normalize_row(raw_row)
         if not any(norm.values()):
             continue
         waybill = _clean_waybill(norm.get("Waybill"))
         master_raw = _clean_waybill(norm.get("Master waybill number"))
         if not waybill and not master_raw:
-            warnings.append(f"Row {idx}: skipped (missing both Waybill and Master waybill number)")
+            warnings.append(f"Row {idx}: skipped (missing both Waybill/AWB and Master AWB)")
             continue
         norm["Waybill"] = waybill
         norm["Master waybill number"] = master_raw
         rows.append(norm)
 
     if not rows:
-        raise HTTPException(status_code=400, detail="No valid shipment rows found in CSV")
+        raise HTTPException(status_code=400, detail="No valid shipment rows found in uploaded sheet")
 
     grouped: dict[str, list[dict[str, str]]] = {}
     for row in rows:
@@ -468,7 +553,7 @@ def import_delhivery_csv(
             shipment.shipment_size = size
             shipment.weight_kg = weight_kg
             shipment.expected_box_count = max(shipment.expected_box_count, expected_boxes)
-            shipment.external_source = "delhivery_csv"
+            shipment.external_source = source_tag
             shipment.external_payload = primary
             if primary.get("Bag seal no"):
                 shipment.bag_seal_no = primary["Bag seal no"][:64]
@@ -495,7 +580,7 @@ def import_delhivery_csv(
                 weight_kg=weight_kg,
                 expected_box_count=expected_boxes,
                 lifecycle_state=derived_state,
-                external_source="delhivery_csv",
+                external_source=source_tag,
                 external_payload=primary,
                 bag_seal_no=(primary.get("Bag seal no") or None),
             )
@@ -623,10 +708,11 @@ def import_delhivery_csv(
     record_audit(
         db,
         actor=actor,
-        supervisor_action="DELHIVERY_CSV_IMPORT",
+        supervisor_action=audit_action,
         override_reason=f"Imported {len(rows)} row(s) from {filename}",
         details={
             "filename": filename,
+            "source_tag": source_tag,
             "rows_processed": len(rows),
             "created_shipments": created_shipments,
             "updated_shipments": updated_shipments,
@@ -648,6 +734,122 @@ def import_delhivery_csv(
         "warnings": warnings,
         "master_awbs": affected_awbs,
     }
+
+
+def import_delhivery_csv(
+    db: Session,
+    *,
+    csv_text: str,
+    filename: str = "delhivery.csv",
+    actor: str = "supervisor",
+    auto_assign_batches: bool = True,
+) -> dict:
+    """Parse a Delhivery CSV/TSV export, group MPS rows by Master waybill, and upsert into SmartLM."""
+    raw_rows = _parse_csv_rows(csv_text)
+    return _import_normalized_rows(
+        db,
+        raw_rows=raw_rows,
+        filename=filename,
+        actor=actor,
+        auto_assign_batches=auto_assign_batches,
+        source_tag="delhivery_csv",
+        audit_action="DELHIVERY_CSV_IMPORT",
+    )
+
+
+def import_spreadsheet(
+    db: Session,
+    *,
+    filename: str = "shipments.xlsx",
+    csv_text: str | None = None,
+    content_base64: str | None = None,
+    actor: str = "supervisor",
+    auto_assign_batches: bool = True,
+) -> dict:
+    """Parse an .xlsx Excel workbook or flexible carrier CSV/TSV upload and ingest into SmartLM."""
+    lower_name = (filename or "shipments.csv").strip().lower()
+    if lower_name.endswith(".xls") and not lower_name.endswith(".xlsx"):
+        raise HTTPException(
+            status_code=400,
+            detail="Legacy .xls binary format is unsupported; save as .xlsx or .csv/.tsv",
+        )
+
+    is_xlsx = False
+    raw_rows: list[dict]
+    if content_base64:
+        raw_bytes = decode_base64_payload(content_base64)
+        is_xlsx = lower_name.endswith(".xlsx") or raw_bytes[:4] == b"PK\x03\x04"
+        if is_xlsx:
+            raw_rows = parse_xlsx_rows(raw_bytes)
+        else:
+            try:
+                decoded_text = raw_bytes.decode("utf-8-sig")
+            except UnicodeDecodeError:
+                decoded_text = raw_bytes.decode("latin-1", errors="replace")
+            raw_rows = _parse_csv_rows(decoded_text)
+    elif csv_text:
+        raw_rows = _parse_csv_rows(csv_text)
+    else:
+        raise HTTPException(status_code=400, detail="Provide either content_base64 (.xlsx/.csv) or csv_text")
+
+    return _import_normalized_rows(
+        db,
+        raw_rows=raw_rows,
+        filename=filename,
+        actor=actor,
+        auto_assign_batches=auto_assign_batches,
+        source_tag="excel_xlsx" if is_xlsx else "sheet_csv",
+        audit_action="SPREADSHEET_IMPORT",
+    )
+
+
+SHEET_TEMPLATE_COLUMNS: list[str] = [
+    "AWB",
+    "Master AWB",
+    "Boxes",
+    "Order ID",
+    "Consignee",
+    "Pincode",
+    "Segment",
+    "Shipment Type",
+    "Arrival Date",
+    "Promise Date",
+    "SLA Deadline",
+    "Payment Mode",
+    "COD Amount",
+    "Order Value",
+    "Weight (kg)",
+    "Status",
+    "Batch ID",
+    "Bag Seal",
+    "Attempts",
+]
+
+
+def export_sheet_template_xlsx() -> bytes:
+    """Generate a ready-to-fill .xlsx workbook with flexible carrier headers."""
+    sample_row = [
+        "EXT-DEMO-1001-B1",
+        "EXT-DEMO-1001",
+        "1",
+        "ORD-EXT-1001",
+        "Apex Manufacturing Dock",
+        "560037",
+        "B2BC",
+        "standard",
+        "2025-08-09",
+        "2025-08-12",
+        "2025-08-13",
+        "prepaid",
+        "0",
+        "2500",
+        "4.5",
+        "AT_HUB",
+        "",
+        "",
+        "0",
+    ]
+    return build_minimal_xlsx_bytes(SHEET_TEMPLATE_COLUMNS, [sample_row])
 
 
 def _smartlm_status_label(state: str) -> str:

@@ -599,3 +599,29 @@ export type OutcomeScorecard = {
   methodology: ScorecardMethodology
   modules: ScorecardModule[]
 }
+
+export type ExternalDecision = {
+  shipment_id: string
+  master_awb: string
+  persisted: boolean
+  readiness_score: number
+  urgency: string
+  predicted_probability: number | null
+  rto_probability: number | null
+  rto_risk_tier: string | null
+  action: string
+  reason_codes: string[]
+  decision_summary: string
+  hold_until: string | null
+  aging_category: string
+  scorer_type: string
+}
+
+export type ExternalEvaluateResponse = {
+  evaluated_at: string
+  evaluation_date: string
+  scorer_mode: string
+  persisted: boolean
+  count: number
+  decisions: ExternalDecision[]
+}
