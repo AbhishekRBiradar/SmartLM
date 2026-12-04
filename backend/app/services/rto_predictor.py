@@ -244,7 +244,25 @@ def train_rto_model(db: Session) -> TrainedRtoModel:
         for j in range(n_feat):
             weights[j] -= lr * ((grad_w[j] / n_train) + l2 * weights[j])
 
-    threshold = round(max(0.20, min(0.45, global_rto * 1.45)), 2)
+    train_probs_fit = [
+        _sigmoid(bias + sum(weights[j] * x_norm[j] for j in range(n_feat)))
+        for x_norm, _ in X_train
+    ]
+    train_labels_fit = [y for _, y in X_train]
+    threshold = round(max(0.20, min(0.42, global_rto * 1.4)), 2)
+    best_fbeta = -1.0
+    beta_sq = 1.25 ** 2
+    for step in range(18, 45, 2):
+        cand = step / 100.0
+        t_tp = sum(1 for y, p in zip(train_labels_fit, train_probs_fit) if p >= cand and y == 1)
+        t_fp = sum(1 for y, p in zip(train_labels_fit, train_probs_fit) if p >= cand and y == 0)
+        t_fn = sum(1 for y, p in zip(train_labels_fit, train_probs_fit) if p < cand and y == 1)
+        p_t = t_tp / (t_tp + t_fp) if (t_tp + t_fp) > 0 else 0.0
+        r_t = t_tp / (t_tp + t_fn) if (t_tp + t_fn) > 0 else 0.0
+        f_beta = ((1.0 + beta_sq) * p_t * r_t) / (beta_sq * p_t + r_t) if (p_t + r_t) > 0 else 0.0
+        if f_beta > best_fbeta:
+            best_fbeta = f_beta
+            threshold = cand
 
     test_probs: list[float] = []
     test_labels: list[int] = []

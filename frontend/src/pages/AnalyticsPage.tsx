@@ -1074,13 +1074,20 @@ export default function AnalyticsPage() {
                     <b>{cvBench.baseline_metrics.accuracy}% ACC</b>
                     <small className="mono">
                       P {cvBench.baseline_metrics.precision} / R {cvBench.baseline_metrics.recall}
+                      {cvBench.baseline_metrics.false_negative_rate != null
+                        ? ` · FNR ${Math.round(cvBench.baseline_metrics.false_negative_rate * 100)}%`
+                        : ''}
                     </small>
                   </div>
                   <div className="mix-cell">
                     <small>TRAINED VISION</small>
                     <b>{cvBench.trained_metrics.accuracy}% ACC</b>
                     <small className="mono">
-                      AUC {cvBench.trained_metrics.roc_auc} · P/R {cvBench.trained_metrics.precision}/{cvBench.trained_metrics.recall}
+                      AUC {cvBench.trained_metrics.roc_auc} · P/R {cvBench.trained_metrics.precision}/
+                      {cvBench.trained_metrics.recall}
+                      {cvBench.trained_metrics.false_negative_rate != null
+                        ? ` · FNR ${Math.round(cvBench.trained_metrics.false_negative_rate * 100)}%`
+                        : ''}
                     </small>
                   </div>
                 </div>

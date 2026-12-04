@@ -101,7 +101,7 @@ def _evaluate_shipment_core(
     action = "DISPATCH_TODAY"
 
     # STAGE 1: Hard operational safety & SLA constraints (cannot be bypassed by ML or preferences)
-    if s.lifecycle_state == "HELD" and s.hold_until and s.hold_until > today and hub_age < settings.max_hold_days:
+    if s.lifecycle_state == "HELD" and s.hold_until and s.hold_until > today and hub_age < settings.max_hold_days and today < s.sla_deadline:
         action = "MAINTAIN_HOLD"
         hold_until = s.hold_until
         reasons.append("CURRENTLY_ON_HARD_HOLD")
@@ -197,6 +197,9 @@ def _evaluate_shipment_core(
         reasons.append("SPLIT_DISPATCH_AUTHORIZED")
     if congested and action == "DISPATCH_TODAY":
         reasons.append("HUB_CONGESTION_CLEAR_LOAD")
+    if today == s.sla_deadline and action != "ESCALATE_AGING":
+        reasons.append("SLA_DUE_TODAY_EXPEDITE")
+        human_reasons.append("SLA deadline is today — prioritize same-day resolution/dispatch")
 
     if use_ml and prob is not None and rto_prob is not None:
         reasons.append(f"ML_PROB_{int(round(prob * 100))}PCT")

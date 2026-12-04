@@ -1,11 +1,11 @@
 import math
-import random
 from dataclasses import dataclass
 from datetime import date
 from sqlalchemy.orm import Session, joinedload
 from app.clock import get_now
 from app.config import settings
 from app.models import Customer, DeliveryAttempt, Shipment
+from app.services.shipment_rules import effective_receiving_days, is_business_customer
 
 FEATURE_SPECS: list[tuple[str, str]] = [
     ("is_receiving_day", "Customer receives on attempt weekday"),
@@ -79,10 +79,10 @@ def _extract_features(
     customer_rate: float,
     pincode_rate: float,
 ) -> list[float]:
-    rec_days = customer.receiving_days if isinstance(customer.receiving_days, list) else []
+    rec_days = effective_receiving_days(customer)
     return [
         1.0 if attempt_weekday in rec_days else 0.0,
-        1.0 if customer.customer_type == "B2B" else 0.0,
+        1.0 if is_business_customer(customer) else 0.0,
         1.0 if attempt_weekday >= 5 else 0.0,
         1.0 if shipment.payment_mode == "cod" else 0.0,
         min(float(shipment.cod_amount or 0), 5000.0) / 5000.0,
@@ -110,14 +110,13 @@ def train_delivery_model(db: Session) -> TrainedDeliveryModel:
         db.query(DeliveryAttempt)
         .join(Shipment)
         .options(joinedload(DeliveryAttempt.shipment).joinedload(Shipment.customer))
+        .order_by(DeliveryAttempt.attempt_date.asc(), DeliveryAttempt.attempt_id.asc())
         .all()
     )
 
     day_names = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
     day_totals = {d: [0, 0] for d in range(7)}
-    pin_totals: dict[str, list[int]] = {}
-    cust_totals: dict[str, list[int]] = {}
-
+    all_pin_totals: dict[str, list[int]] = {}
     for att in attempts:
         y = 1 if att.outcome == "success" else 0
         s = att.shipment
@@ -125,27 +124,13 @@ def train_delivery_model(db: Session) -> TrainedDeliveryModel:
         day_totals[att.day_of_week][0] += y
         day_totals[att.day_of_week][1] += 1
         if c:
-            pin_totals.setdefault(c.pincode, [0, 0])
-            pin_totals[c.pincode][0] += y
-            pin_totals[c.pincode][1] += 1
-            cust_totals.setdefault(c.customer_id, [0, 0])
-            cust_totals[c.customer_id][0] += y
-            cust_totals[c.customer_id][1] += 1
+            all_pin_totals.setdefault(c.pincode, [0, 0])
+            all_pin_totals[c.pincode][0] += y
+            all_pin_totals[c.pincode][1] += 1
 
-    total_success = sum(v[0] for v in day_totals.values())
-    total_attempts = sum(v[1] for v in day_totals.values())
-    global_rate = (total_success / total_attempts) if total_attempts > 0 else 0.72
-
-    # Empirical-Bayes smoothed lookup rates (prior strength = 5)
-    prior = 5.0
-    customer_rates = {
-        cid: (succ + prior * global_rate) / (cnt + prior)
-        for cid, (succ, cnt) in cust_totals.items()
-    }
-    pincode_rates = {
-        pin: (succ + prior * global_rate) / (cnt + prior)
-        for pin, (succ, cnt) in pin_totals.items()
-    }
+    all_success = sum(v[0] for v in day_totals.values())
+    all_total = sum(v[1] for v in day_totals.values())
+    all_global_rate = (all_success / all_total) if all_total > 0 else 0.72
 
     weekday_stats = [
         {
@@ -154,7 +139,7 @@ def train_delivery_model(db: Session) -> TrainedDeliveryModel:
             "attempts": day_totals[d][1],
             "success_rate": round((day_totals[d][0] / day_totals[d][1]) * 100, 1)
             if day_totals[d][1] > 0
-            else round(global_rate * 100, 1),
+            else round(all_global_rate * 100, 1),
         }
         for d in range(7)
     ]
@@ -166,13 +151,34 @@ def train_delivery_model(db: Session) -> TrainedDeliveryModel:
                 "attempts": cnt,
                 "success_rate": round((succ / cnt) * 100, 1),
             }
-            for pin, (succ, cnt) in pin_totals.items()
+            for pin, (succ, cnt) in all_pin_totals.items()
         ],
         key=lambda r: r["pincode"],
     )
 
+    prior = 5.0
     n_feat = len(FEATURE_SPECS)
     if len(attempts) < 25:
+        cust_totals: dict[str, list[int]] = {}
+        pin_totals: dict[str, list[int]] = {}
+        for att in attempts:
+            y = 1 if att.outcome == "success" else 0
+            c = att.shipment.customer if att.shipment else None
+            if c:
+                cust_totals.setdefault(c.customer_id, [0, 0])
+                cust_totals[c.customer_id][0] += y
+                cust_totals[c.customer_id][1] += 1
+                pin_totals.setdefault(c.pincode, [0, 0])
+                pin_totals[c.pincode][0] += y
+                pin_totals[c.pincode][1] += 1
+        customer_rates = {
+            cid: (succ + prior * all_global_rate) / (cnt + prior)
+            for cid, (succ, cnt) in cust_totals.items()
+        }
+        pincode_rates = {
+            pin: (succ + prior * all_global_rate) / (cnt + prior)
+            for pin, (succ, cnt) in pin_totals.items()
+        }
         # Fallback domain priors when DB has minimal historical attempt rows
         model = TrainedDeliveryModel(
             weights=[0.95, 0.10, 0.15, -0.55, -0.25, -0.15, -0.10, -0.05, 0.85, 0.35],
@@ -181,7 +187,7 @@ def train_delivery_model(db: Session) -> TrainedDeliveryModel:
             stds=[0.5] * n_feat,
             customer_rates=customer_rates,
             pincode_rates=pincode_rates,
-            global_rate=global_rate,
+            global_rate=all_global_rate,
             train_samples=len(attempts),
             test_samples=0,
             accuracy=0.78,
@@ -200,34 +206,59 @@ def train_delivery_model(db: Session) -> TrainedDeliveryModel:
         _CACHED_KEY = (_bind_url(db), len(attempts))
         return model
 
-    # Build leak-free dataset (subtract current attempt's label from customer/pincode aggregate!)
-    dataset: list[tuple[list[float], int]] = []
-    for att in attempts:
+    # Strict chronological 80/20 split: fit customer & pincode Empirical-Bayes priors strictly on train_att (zero leak)
+    split_idx = max(20, int(len(attempts) * 0.8))
+    train_attempts = attempts[:split_idx]
+    test_attempts = attempts[split_idx:] or attempts[-min(20, len(attempts)) :]
+
+    cust_totals: dict[str, list[int]] = {}
+    pin_totals: dict[str, list[int]] = {}
+    tr_succ = 0
+    for att in train_attempts:
+        y = 1 if att.outcome == "success" else 0
+        tr_succ += y
+        c = att.shipment.customer if att.shipment else None
+        if c:
+            cust_totals.setdefault(c.customer_id, [0, 0])
+            cust_totals[c.customer_id][0] += y
+            cust_totals[c.customer_id][1] += 1
+            pin_totals.setdefault(c.pincode, [0, 0])
+            pin_totals[c.pincode][0] += y
+            pin_totals[c.pincode][1] += 1
+
+    global_rate = (tr_succ / len(train_attempts)) if train_attempts else 0.72
+    customer_rates = {
+        cid: (succ + prior * global_rate) / (cnt + prior)
+        for cid, (succ, cnt) in cust_totals.items()
+    }
+    pincode_rates = {
+        pin: (succ + prior * global_rate) / (cnt + prior)
+        for pin, (succ, cnt) in pin_totals.items()
+    }
+
+    train_set: list[tuple[list[float], int]] = []
+    for att in train_attempts:
         s = att.shipment
         c = s.customer if s else None
         if not s or not c:
             continue
         y = 1 if att.outcome == "success" else 0
         c_succ, c_cnt = cust_totals.get(c.customer_id, [0, 0])
-        loo_cust = (
-            ((c_succ - y) + prior * global_rate) / ((c_cnt - 1) + prior)
-            if c_cnt > 1
-            else global_rate
-        )
+        loo_cust = ((c_succ - y) + prior * global_rate) / ((c_cnt - 1) + prior) if c_cnt > 1 else global_rate
         p_succ, p_cnt = pin_totals.get(c.pincode, [0, 0])
-        loo_pin = (
-            ((p_succ - y) + prior * global_rate) / ((p_cnt - 1) + prior)
-            if p_cnt > 1
-            else global_rate
-        )
-        x = _extract_features(s, c, att.day_of_week, loo_cust, loo_pin)
-        dataset.append((x, y))
+        loo_pin = ((p_succ - y) + prior * global_rate) / ((p_cnt - 1) + prior) if p_cnt > 1 else global_rate
+        train_set.append((_extract_features(s, c, att.day_of_week, loo_cust, loo_pin), y))
 
-    rng = random.Random(settings.random_seed)
-    rng.shuffle(dataset)
-    split_idx = max(1, int(len(dataset) * 0.8))
-    train_set = dataset[:split_idx]
-    test_set = dataset[split_idx:] or dataset[-min(20, len(dataset)):]
+    test_set: list[tuple[list[float], int]] = []
+    for att in test_attempts:
+        s = att.shipment
+        c = s.customer if s else None
+        if not s or not c:
+            continue
+        y = 1 if att.outcome == "success" else 0
+        c_rate = customer_rates.get(c.customer_id, global_rate)
+        p_rate = pincode_rates.get(c.pincode, global_rate)
+        test_set.append((_extract_features(s, c, att.day_of_week, c_rate, p_rate), y))
 
     # Standardize features on train split only
     means = [0.0] * n_feat

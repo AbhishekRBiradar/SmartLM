@@ -322,8 +322,22 @@ export type AnalyticsOverview = {
   cv_benchmark?: {
     train_samples: number
     test_samples: number
-    baseline_metrics: { accuracy: number; precision: number; recall: number; roc_auc: number; brier_score: number }
-    trained_metrics: { accuracy: number; precision: number; recall: number; roc_auc: number; brier_score: number }
+    baseline_metrics: {
+      accuracy: number
+      precision: number
+      recall: number
+      false_negative_rate?: number
+      roc_auc: number
+      brier_score: number
+    }
+    trained_metrics: {
+      accuracy: number
+      precision: number
+      recall: number
+      false_negative_rate?: number
+      roc_auc: number
+      brier_score: number
+    }
     trained_at: string
     dataset_note: string
   } | null

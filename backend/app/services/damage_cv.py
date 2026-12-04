@@ -462,6 +462,26 @@ def train_vision_damage_model() -> TrainedVisionDamageModel:
         for j in range(n_feat):
             weights[j] -= lr * ((gw[j] / len(X_train)) + l2 * weights[j])
 
+    train_probs = [
+        _sigmoid(bias + sum(weights[j] * xn[j] for j in range(n_feat)))
+        for xn, _ in X_train
+    ]
+    train_labels = [y for _, y in X_train]
+    decision_threshold = 0.50
+    best_score = -1.0
+    for cand in (0.40, 0.42, 0.44, 0.46, 0.48, 0.50):
+        t_tp = sum(1 for y, p in zip(train_labels, train_probs) if p >= cand and y == 1)
+        t_fp = sum(1 for y, p in zip(train_labels, train_probs) if p >= cand and y == 0)
+        t_fn = sum(1 for y, p in zip(train_labels, train_probs) if p < cand and y == 1)
+        p_t = t_tp / (t_tp + t_fp) if (t_tp + t_fp) > 0 else 0.0
+        r_t = t_tp / (t_tp + t_fn) if (t_tp + t_fn) > 0 else 0.0
+        # F-1.5 favors catching damaged parcels (low False-Negative Rate) without noisy false holds
+        beta_sq = 1.5 ** 2
+        score = ((1.0 + beta_sq) * p_t * r_t) / (beta_sq * p_t + r_t) if (p_t + r_t) > 0 else 0.0
+        if p_t >= 0.80 and score >= best_score:
+            best_score = score
+            decision_threshold = cand
+
     test_labels = [y for _, _, y in test_set]
     base_probs = [bp for _, bp, _ in test_set]
     vision_probs = [
@@ -477,7 +497,7 @@ def train_vision_damage_model() -> TrainedVisionDamageModel:
         train_samples=len(train_set),
         test_samples=len(test_set),
         baseline_metrics=_eval_binary_metrics(test_labels, base_probs, threshold=0.5),
-        trained_metrics=_eval_binary_metrics(test_labels, vision_probs, threshold=0.5),
+        trained_metrics=_eval_binary_metrics(test_labels, vision_probs, threshold=decision_threshold),
         trained_at=get_now().isoformat(),
         dataset_note="60 labeled synthetic 32x32 RGB parcel PNGs (70/30 held-out split; pure-Python pixel decoding)",
     )
