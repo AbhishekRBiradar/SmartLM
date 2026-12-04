@@ -330,6 +330,9 @@ export default function AnalyticsPage() {
           </p>
         </div>
         <div className="head-actions">
+          <Link className="btn" to="/scorecard">
+            <TrendingUp size={14} /> Outcome Scorecard
+          </Link>
           <span className="mono-chip">
             {user?.username ?? '—'} · {user?.role.toUpperCase() ?? 'USER'}
           </span>

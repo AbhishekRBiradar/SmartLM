@@ -481,3 +481,42 @@ class CreateUserRequest(BaseModel):
     full_name: str = Field(min_length=2, max_length=120)
     role: str = "scanner"
     password: str = Field(min_length=6, max_length=128)
+
+
+class ScorecardComparisonRowOut(BaseModel):
+    metric: str
+    baseline: str
+    smartlm: str
+    detail: str
+
+
+class ScorecardModuleOut(BaseModel):
+    key: str
+    index: str
+    title: str
+    question: str
+    evidence_type: str
+    sample_size: int
+    baseline_label: str
+    smartlm_label: str
+    headline_metric_label: str
+    headline_baseline_value: str
+    headline_smartlm_value: str
+    headline_delta_note: str
+    comparison_rows: list[ScorecardComparisonRowOut]
+    confusion_matrix: dict[str, int] | None = None
+    limitation_note: str
+
+
+class ScorecardMethodologyOut(BaseModel):
+    baseline_definition: str
+    integrity_standard: str
+    dataset_counts: dict[str, int]
+
+
+class OutcomeScorecardOut(BaseModel):
+    generated_at: str
+    business_date: str
+    scorer_mode: str
+    methodology: ScorecardMethodologyOut
+    modules: list[ScorecardModuleOut]

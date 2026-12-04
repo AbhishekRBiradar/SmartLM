@@ -13,6 +13,7 @@ import {
   Search,
   ShieldCheck,
   Sun,
+  TrendingUp,
   UserCheck,
 } from 'lucide-react'
 import { getSummary } from './api'
@@ -27,6 +28,7 @@ import ShipmentDetailPage from './pages/ShipmentDetailPage'
 import DispatchValidationPage from './pages/DispatchValidationPage'
 import AuditLogPage from './pages/AuditLogPage'
 import AnalyticsPage from './pages/AnalyticsPage'
+import OutcomeScorecardPage from './pages/OutcomeScorecardPage'
 
 function Shell({ children }: { children: React.ReactNode }) {
   const location = useLocation()
@@ -49,15 +51,17 @@ function Shell({ children }: { children: React.ReactNode }) {
 
   const routeLabel = location.pathname.startsWith('/dispatch')
     ? 'DISPATCH_VALIDATION'
-    : location.pathname.startsWith('/analytics')
-      ? 'ANALYTICS_ML'
-      : location.pathname.startsWith('/shipments/')
-        ? 'LOAD_PROFILE'
-        : location.pathname.startsWith('/shipments')
-          ? 'FREIGHT_QUEUE'
-          : location.pathname.startsWith('/audit')
-            ? 'AUDIT_STREAM'
-            : 'OPERATIONS_COMMAND'
+    : location.pathname.startsWith('/scorecard')
+      ? 'OUTCOME_SCORECARD'
+      : location.pathname.startsWith('/analytics')
+        ? 'ANALYTICS_ML'
+        : location.pathname.startsWith('/shipments/')
+          ? 'LOAD_PROFILE'
+          : location.pathname.startsWith('/shipments')
+            ? 'FREIGHT_QUEUE'
+            : location.pathname.startsWith('/audit')
+              ? 'AUDIT_STREAM'
+              : 'OPERATIONS_COMMAND'
 
   return (
     <div className="shell">
@@ -102,6 +106,11 @@ function Shell({ children }: { children: React.ReactNode }) {
           <Activity size={15} />
           <span>Analytics &amp; ML</span>
           <i className="nav-badge accent">AI</i>
+        </NavLink>
+        <NavLink className={({ isActive }) => (isActive ? 'nav active' : 'nav')} to="/scorecard">
+          <TrendingUp size={15} />
+          <span>Outcome scorecard</span>
+          <i className="nav-badge accent">6</i>
         </NavLink>
 
         <button
@@ -183,6 +192,9 @@ function Shell({ children }: { children: React.ReactNode }) {
           <NavLink className={({ isActive }) => (isActive ? 'pill active' : 'pill')} to="/analytics">
             Analytics &amp; ML
           </NavLink>
+          <NavLink className={({ isActive }) => (isActive ? 'pill active' : 'pill')} to="/scorecard">
+            Scorecard
+          </NavLink>
         </nav>
 
         <div className="route-stage" key={location.pathname}>
@@ -219,6 +231,7 @@ function AuthGate() {
         <Route path="/dispatch" element={<DispatchValidationPage />} />
         <Route path="/audit" element={<AuditLogPage />} />
         <Route path="/analytics" element={<AnalyticsPage />} />
+        <Route path="/scorecard" element={<OutcomeScorecardPage />} />
       </Routes>
     </Shell>
   )

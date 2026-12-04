@@ -365,16 +365,14 @@ def evaluate_shipment_pipeline(db: Session, shipment_id: str, *, mode: str = "hy
     }
 
 
-def score_active_shipments(
+def evaluate_active_shipments_snapshot(
     db: Session,
     *,
-    actor: str = "decision_engine",
     mode: str = "hybrid",
-) -> list[Recommendation]:
-    """Run unified rule or hybrid ML + RTO + CV + aging decision scoring across active hub shipments."""
+) -> list[tuple[Shipment, dict]]:
+    """Run unified rule or hybrid intelligence pipeline read-only across active hub shipments."""
     clean_mode = "rule" if mode.strip().lower() == "rule" else "hybrid"
     today = get_today()
-    now = get_now()
 
     delivery_model = get_delivery_model(db) if clean_mode == "hybrid" else None
     rto_model = get_rto_model(db) if clean_mode == "hybrid" else None
@@ -410,12 +408,7 @@ def score_active_shipments(
     occupancy_ratio = (occupied / hub.max_capacity_units) if hub and hub.max_capacity_units else 0.0
     congested = occupancy_ratio >= settings.congestion_threshold
 
-    db.query(Recommendation).filter(
-        Recommendation.shipment_id.in_(shipment_ids),
-        Recommendation.status == "pending",
-    ).delete(synchronize_session=False)
-
-    created: list[Recommendation] = []
+    evaluated_rows: list[tuple[Shipment, dict]] = []
     for s in shipments:
         if not s.customer:
             continue
@@ -430,6 +423,35 @@ def score_active_shipments(
             delivery_model=delivery_model,
             rto_model=rto_model,
         )
+        evaluated_rows.append((s, evaluated))
+    return evaluated_rows
+
+
+def score_active_shipments(
+    db: Session,
+    *,
+    actor: str = "decision_engine",
+    mode: str = "hybrid",
+) -> list[Recommendation]:
+    """Run unified rule or hybrid ML + RTO + CV + aging decision scoring across active hub shipments."""
+    clean_mode = "rule" if mode.strip().lower() == "rule" else "hybrid"
+    now = get_now()
+
+    evaluated_rows = evaluate_active_shipments_snapshot(db, mode=clean_mode)
+    if not evaluated_rows:
+        return []
+
+    delivery_model = get_delivery_model(db) if clean_mode == "hybrid" else None
+    rto_model = get_rto_model(db) if clean_mode == "hybrid" else None
+
+    shipment_ids = [s.shipment_id for s, _ in evaluated_rows]
+    db.query(Recommendation).filter(
+        Recommendation.shipment_id.in_(shipment_ids),
+        Recommendation.status == "pending",
+    ).delete(synchronize_session=False)
+
+    created: list[Recommendation] = []
+    for s, evaluated in evaluated_rows:
         rec = Recommendation(
             recommendation_id=f"REC-{uuid4().hex[:10].upper()}",
             shipment_id=s.shipment_id,

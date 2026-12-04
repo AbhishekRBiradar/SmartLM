@@ -543,3 +543,59 @@ export type ShipmentDecisionFlow = {
     hub_congested: boolean
   }
 }
+
+export type ScorecardComparisonRow = {
+  metric: string
+  baseline: string
+  smartlm: string
+  detail: string
+}
+
+export type ScorecardModule = {
+  key: string
+  index: string
+  title: string
+  question: string
+  evidence_type:
+    | 'HISTORICAL_LABELED_OUTCOMES'
+    | 'CONTROLLED_CV_BENCHMARK'
+    | 'OBSERVED_HUB_GATES'
+    | 'COUNTERFACTUAL_POLICY_REPLAY'
+    | string
+  sample_size: number
+  baseline_label: string
+  smartlm_label: string
+  headline_metric_label: string
+  headline_baseline_value: string
+  headline_smartlm_value: string
+  headline_delta_note: string
+  comparison_rows: ScorecardComparisonRow[]
+  confusion_matrix: {
+    tp: number
+    fp: number
+    tn: number
+    fn: number
+  } | null
+  limitation_note: string
+}
+
+export type ScorecardMethodology = {
+  baseline_definition: string
+  integrity_standard: string
+  dataset_counts: {
+    historical_completed_shipments: number
+    historical_holdout_shipments: number
+    historical_attempts_total: number
+    active_hub_shipments: number
+    dock_cv_inspections: number
+    audit_gate_events: number
+  }
+}
+
+export type OutcomeScorecard = {
+  generated_at: string
+  business_date: string
+  scorer_mode: 'hybrid' | 'rule' | string
+  methodology: ScorecardMethodology
+  modules: ScorecardModule[]
+}

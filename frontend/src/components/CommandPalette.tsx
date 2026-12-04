@@ -72,6 +72,13 @@ export function CommandPalette({
         meta: 'Delivery probability model, AI recommendations & customer outreach simulator',
         path: '/analytics',
       },
+      {
+        id: 'nav-scorecard',
+        group: 'WORKSPACE',
+        label: 'Outcome Scorecard (6 Problem Areas)',
+        meta: 'Baseline vs SmartLM evaluation for availability, RTO, damage FNR, MPS & SLA',
+        path: '/scorecard',
+      },
     ]
     const navItems = allNav.filter(
       (item) => !q || item.label.toLowerCase().includes(q) || item.meta.toLowerCase().includes(q)

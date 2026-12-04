@@ -2011,6 +2011,188 @@ section {
   border: 1px solid var(--accent-border);
 }
 
+/* Outcome Scorecard (Milestone 1) */
+.scorecard-honesty-banner {
+  margin-bottom: 14px;
+}
+
+.scorecard-honesty-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+
+.scorecard-honesty-grid p {
+  margin: 6px 0 0;
+  line-height: 1.5;
+  color: var(--ink-soft);
+  float: none;
+}
+
+.scorecard-summary-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 14px;
+  margin-bottom: 18px;
+}
+
+.scorecard-tile {
+  text-align: left;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  transition: border-color 0.18s ease, transform 0.18s var(--ease-spring);
+}
+
+.scorecard-tile:hover {
+  border-color: var(--accent-border);
+  transform: translateY(-1px);
+}
+
+.scorecard-tile.active {
+  border-color: var(--accent);
+  box-shadow: var(--shadow-elevated);
+}
+
+.scorecard-tile-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+
+.scorecard-tile h3 {
+  margin: 0;
+  font: 600 16px 'Space Grotesk';
+  color: var(--ink);
+}
+
+.scorecard-question {
+  font-size: 12px;
+  color: var(--muted);
+  line-height: 1.4;
+}
+
+.scorecard-vs-box {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--surface-soft);
+  border: 1px solid var(--border);
+}
+
+.scorecard-vs-box span {
+  display: block;
+  font: 10.5px 'DM Mono';
+  color: var(--muted);
+  text-transform: uppercase;
+}
+
+.scorecard-vs-box b {
+  font-size: 12px;
+  color: var(--ink);
+}
+
+.scorecard-delta {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--ink-soft);
+  float: none;
+}
+
+.scorecard-details-list {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.scorecard-detail-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.scorecard-detail-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.scorecard-detail-head h2 {
+  margin: 4px 0;
+  font: 600 18px 'Space Grotesk';
+}
+
+.scorecard-detail-head p {
+  margin: 0;
+  color: var(--muted);
+  float: none;
+}
+
+.scorecard-policy-tags {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-width: 440px;
+}
+
+.scorecard-table-wrap table {
+  min-width: 680px;
+}
+
+.scorecard-cm-strip {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.scorecard-cm-cell {
+  border-radius: 8px;
+  padding: 10px 12px;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.scorecard-cm-cell small {
+  font: 11px 'DM Mono';
+}
+
+.scorecard-cm-cell b {
+  font: 700 16px 'Space Grotesk';
+}
+
+.scorecard-limitation {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--muted);
+  line-height: 1.45;
+  padding-top: 8px;
+  border-top: 1px dashed var(--border);
+}
+
+@media (max-width: 1100px) {
+  .scorecard-summary-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 760px) {
+  .scorecard-honesty-grid,
+  .scorecard-summary-grid,
+  .scorecard-cm-strip {
+    grid-template-columns: 1fr;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

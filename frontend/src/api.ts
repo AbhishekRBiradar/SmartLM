@@ -12,6 +12,7 @@ import type {
   CustomerContact,
   CustomerOption,
   DelhiveryImportResult,
+  OutcomeScorecard,
   Recommendation,
   ShapExplanation,
   Shipment,
@@ -475,3 +476,6 @@ export const runCVInspection = (payload: {
     method: 'POST',
     body: JSON.stringify(payload),
   })
+
+export const getOutcomeScorecard = (mode: 'hybrid' | 'rule' = 'hybrid') =>
+  request<OutcomeScorecard>(`/evaluation/scorecard?mode=${encodeURIComponent(mode)}`)

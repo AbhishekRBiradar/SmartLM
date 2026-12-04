@@ -390,11 +390,21 @@ def _eval_binary_metrics(labels: list[int], probs: list[float], threshold: float
         brier += (p - y) ** 2
     prec = round(tp / (tp + fp), 4) if (tp + fp) > 0 else 0.0
     rec = round(tp / (tp + fn), 4) if (tp + fn) > 0 else 0.0
+    f1 = round((2 * prec * rec) / (prec + rec), 4) if (prec + rec) > 0 else 0.0
+    fnr = round(fn / (tp + fn), 4) if (tp + fn) > 0 else 0.0
+    fpr = round(fp / (fp + tn), 4) if (fp + tn) > 0 else 0.0
     acc = round((tp + tn) / max(1, len(labels)), 4)
     return {
         "accuracy": round(acc * 100, 1),
         "precision": prec,
         "recall": rec,
+        "f1_score": f1,
+        "false_negative_rate": fnr,
+        "false_positive_rate": fpr,
+        "tp": tp,
+        "fp": fp,
+        "tn": tn,
+        "fn": fn,
         "roc_auc": _compute_auc(labels, probs),
         "brier_score": round(brier / max(1, len(labels)), 4),
     }

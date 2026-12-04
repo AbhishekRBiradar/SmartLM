@@ -327,6 +327,24 @@ def get_rto_model(db: Session, *, force_retrain: bool = False) -> TrainedRtoMode
     return _CACHED_RTO_MODEL
 
 
+def score_rto_probability_for_attempts(
+    model: TrainedRtoModel,
+    shipment: Shipment,
+    customer: Customer,
+    target_date: date,
+    prior_attempts: list[DeliveryAttempt],
+) -> float:
+    """Compute leak-free logistic regression RTO probability given explicit prior attempts."""
+    c_rate = model.customer_rto_rates.get(customer.customer_id, model.global_rto_rate)
+    p_rate = model.pincode_rto_rates.get(customer.pincode, model.global_rto_rate)
+    raw = _extract_rto_features(shipment, customer, target_date, prior_attempts, c_rate, p_rate)
+    z = model.bias + sum(
+        model.weights[idx] * ((raw[idx] - model.means[idx]) / model.stds[idx])
+        for idx in range(len(RTO_FEATURE_SPECS))
+    )
+    return round(max(0.02, min(0.96, _sigmoid(z))), 4)
+
+
 def predict_shipment_rto(
     model: TrainedRtoModel,
     shipment: Shipment,
