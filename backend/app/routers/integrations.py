@@ -8,6 +8,8 @@ from app.schemas import (
     DelhiveryCsvImportResult,
     ExternalEvaluateRequest,
     ExternalEvaluateResponse,
+    ExternalOutcomesRequest,
+    ExternalOutcomesResponse,
     SheetImportRequest,
 )
 from app.services.auth import get_current_user, require_roles
@@ -18,7 +20,11 @@ from app.services.delhivery_csv import (
     import_delhivery_csv,
     import_spreadsheet,
 )
-from app.services.external_api import evaluate_external_shipments
+from app.services.external_api import (
+    evaluate_external_shipments,
+    export_decision_sheet,
+    ingest_external_outcomes,
+)
 
 router = APIRouter(prefix="/integrations", tags=["integrations"])
 
@@ -116,5 +122,48 @@ def evaluate_external_api(
         mode=payload.mode,
         target_date=payload.target_date,
         persist=payload.persist,
+        actor=current_user.username,
+    )
+
+
+@router.get("/sheets/decisions.csv")
+def export_decisions_csv(
+    mode: str = Query(default="hybrid"),
+    batch_id: str | None = None,
+    _: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    body, media_type, fname = export_decision_sheet(db, fmt="csv", mode=mode, batch_id=batch_id)
+    return Response(
+        content=body,
+        media_type=media_type,
+        headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+    )
+
+
+@router.get("/sheets/decisions.xlsx")
+def export_decisions_xlsx(
+    mode: str = Query(default="hybrid"),
+    batch_id: str | None = None,
+    _: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    body, media_type, fname = export_decision_sheet(db, fmt="xlsx", mode=mode, batch_id=batch_id)
+    return Response(
+        content=body,
+        media_type=media_type,
+        headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+    )
+
+
+@router.post("/v1/outcomes", response_model=ExternalOutcomesResponse)
+def ingest_outcomes_api(
+    payload: ExternalOutcomesRequest,
+    current_user: User = Depends(require_roles("supervisor", "admin")),
+    db: Session = Depends(get_db),
+):
+    return ingest_external_outcomes(
+        db,
+        outcomes=payload.outcomes,
         actor=current_user.username,
     )

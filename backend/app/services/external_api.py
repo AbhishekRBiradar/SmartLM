@@ -1,4 +1,6 @@
 from datetime import date, timedelta
+import csv
+import io
 from uuid import uuid4
 from sqlalchemy.orm import Session, joinedload
 from app.clock import get_now, get_today
@@ -14,10 +16,11 @@ from app.models import (
 )
 from app.services.audit import record_audit
 from app.services.ml_predictor import get_delivery_model
-from app.services.recommendations import _evaluate_shipment_core
+from app.services.recommendations import _evaluate_shipment_core, evaluate_active_shipments_snapshot
 from app.services.rto_predictor import get_rto_model
 from app.services.shipment_rules import ALL_SEGMENTS
 from app.services.state_machine import ACTIVE_HUB_STATES
+from app.services.xlsx_parser import build_minimal_xlsx_bytes
 
 
 def _default_receiving_days(segment: str, explicit_days: list[int] | None, sunday_ok: bool | None) -> list[int]:
@@ -314,4 +317,177 @@ def evaluate_external_shipments(
         "persisted": persist,
         "count": len(decisions),
         "decisions": decisions,
+    }
+
+
+DECISION_SHEET_COLUMNS: list[str] = [
+    "Master AWB",
+    "Order ID",
+    "Batch ID",
+    "Customer Name",
+    "Segment",
+    "Pincode",
+    "Lifecycle State",
+    "Expected Boxes",
+    "Scanned Boxes",
+    "Payment Mode",
+    "COD Amount",
+    "Weight (kg)",
+    "Recommended Action",
+    "Readiness Score",
+    "Urgency",
+    "Delivery Prob %",
+    "RTO Risk %",
+    "RTO Tier",
+    "Hold Until",
+    "SLA Deadline",
+    "Aging Category",
+    "Reason Codes",
+    "Decision Summary",
+]
+
+
+def _build_decision_rows(db: Session, *, mode: str = "hybrid", batch_id: str | None = None) -> list[list[str]]:
+    snapshots = evaluate_active_shipments_snapshot(db, mode=mode)
+    if batch_id:
+        clean_b = batch_id.strip().upper()
+        snapshots = [(s, ev) for s, ev in snapshots if s.dispatch_batch_id == clean_b]
+
+    rows: list[list[str]] = []
+    for s, ev in snapshots:
+        c = s.customer
+        ev_info = ev["evidence"]
+        disp = ev_info["dispatch_integrity"]
+        deliv_pct = f"{round(ev['predicted_probability'] * 100.0, 1)}" if ev["predicted_probability"] is not None else ""
+        rto_pct = f"{round(ev['rto_probability'] * 100.0, 1)}" if ev["rto_probability"] is not None else ""
+        rows.append(
+            [
+                s.master_awb,
+                s.order_id,
+                s.dispatch_batch_id or "",
+                c.name if c else "",
+                ev_info["availability"]["customer_segment"],
+                c.pincode if c else "",
+                s.lifecycle_state,
+                str(s.expected_box_count),
+                str(disp["pieces_scanned"]),
+                s.payment_mode,
+                str(s.cod_amount),
+                f"{float(s.weight_kg or 0.0):.1f}",
+                ev["action"],
+                str(ev["readiness_score"]),
+                ev["urgency"],
+                deliv_pct,
+                rto_pct,
+                str(ev["rto_risk_tier"] or ""),
+                ev["hold_until"].isoformat() if ev["hold_until"] else "",
+                s.sla_deadline.isoformat(),
+                ev["aging_category"],
+                " | ".join(ev["reason_codes"]),
+                ev["decision_summary"],
+            ]
+        )
+    return rows
+
+
+def export_decision_sheet(
+    db: Session,
+    *,
+    fmt: str = "csv",
+    mode: str = "hybrid",
+    batch_id: str | None = None,
+) -> tuple[bytes | str, str, str]:
+    """Export active SmartLM pre-dispatch AI decisions as CSV or XLSX for external TMS import."""
+    clean_mode = "rule" if mode.strip().lower() == "rule" else "hybrid"
+    rows = _build_decision_rows(db, mode=clean_mode, batch_id=batch_id)
+    prefix = f"smartlm_decisions_{batch_id.strip().lower()}" if batch_id else f"smartlm_decisions_{clean_mode}"
+
+    if fmt.strip().lower() == "xlsx":
+        return (
+            build_minimal_xlsx_bytes(DECISION_SHEET_COLUMNS, rows),
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            f"{prefix}.xlsx",
+        )
+
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(DECISION_SHEET_COLUMNS)
+    writer.writerows(rows)
+    return buf.getvalue(), "text/csv; charset=utf-8", f"{prefix}.csv"
+
+
+def ingest_external_outcomes(
+    db: Session,
+    *,
+    outcomes: list,
+    actor: str = "api_client",
+) -> dict:
+    """Ingest ground-truth attempt and terminal outcomes (DELIVERED/RTO) from external carriers."""
+    today = get_today()
+    attempts_logged = 0
+    marked_delivered = 0
+    marked_rto = 0
+    not_found_awbs: list[str] = []
+    updated_awbs: list[str] = []
+
+    for item in outcomes:
+        awb = item.master_awb.strip().upper()[:40]
+        s = db.query(Shipment).filter(Shipment.master_awb == awb).first()
+        if not s:
+            not_found_awbs.append(awb)
+            continue
+
+        att_date = item.attempt_date or today
+        fail_reason = None if item.attempt_outcome == "success" else (item.failure_reason or item.attempt_outcome)[:80]
+        db.add(
+            DeliveryAttempt(
+                attempt_id=f"ATT-{uuid4().hex[:10].upper()}",
+                shipment_id=s.shipment_id,
+                attempt_date=att_date,
+                day_of_week=att_date.weekday(),
+                outcome=item.attempt_outcome,
+                rider_id=(item.rider_id[:36] if item.rider_id else s.assigned_rider),
+                failure_reason=fail_reason,
+            )
+        )
+        attempts_logged += 1
+
+        target_terminal = item.terminal_state or ("DELIVERED" if item.attempt_outcome == "success" else None)
+        prev_state = s.lifecycle_state
+        if target_terminal in {"DELIVERED", "RTO"}:
+            s.lifecycle_state = target_terminal
+            if target_terminal == "DELIVERED":
+                marked_delivered += 1
+            else:
+                marked_rto += 1
+            db.query(Recommendation).filter(
+                Recommendation.shipment_id == s.shipment_id,
+                Recommendation.status == "pending",
+            ).update({"status": "closed_by_outcome"}, synchronize_session=False)
+
+        record_audit(
+            db,
+            actor=actor,
+            supervisor_action="EXTERNAL_OUTCOME_SYNC",
+            shipment_id=s.shipment_id,
+            from_state=prev_state,
+            to_state=s.lifecycle_state,
+            override_reason=f"Outcome={item.attempt_outcome}" + (f" ({target_terminal})" if target_terminal else ""),
+            details={
+                "master_awb": s.master_awb,
+                "attempt_outcome": item.attempt_outcome,
+                "attempt_date": att_date.isoformat(),
+                "terminal_state": target_terminal,
+            },
+        )
+        updated_awbs.append(s.master_awb)
+
+    db.commit()
+    return {
+        "processed": len(outcomes),
+        "attempts_logged": attempts_logged,
+        "marked_delivered": marked_delivered,
+        "marked_rto": marked_rto,
+        "not_found_awbs": not_found_awbs,
+        "updated_awbs": updated_awbs,
     }

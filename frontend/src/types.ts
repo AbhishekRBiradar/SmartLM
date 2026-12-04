@@ -639,3 +639,12 @@ export type ExternalEvaluateResponse = {
   count: number
   decisions: ExternalDecision[]
 }
+
+export type ExternalOutcomesResponse = {
+  processed: number
+  attempts_logged: number
+  marked_delivered: number
+  marked_rto: number
+  not_found_awbs: string[]
+  updated_awbs: string[]
+}

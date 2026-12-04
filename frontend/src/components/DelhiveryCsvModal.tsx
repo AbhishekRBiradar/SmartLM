@@ -4,13 +4,19 @@ import { Download, FileSpreadsheet, Sparkles, Upload, X } from 'lucide-react'
 import {
   downloadAuthenticatedFile,
   evaluateExternalApi,
+  getDecisionSheetPath,
   getDelhiveryExportPath,
   getSheetTemplateXlsxPath,
   importCarrierSheet,
+  submitExternalOutcomes,
 } from '../api'
 import { useAuth } from './AuthContext'
 import { useToast } from './ToastContext'
-import type { DelhiveryImportResult, ExternalEvaluateResponse } from '../types'
+import type {
+  DelhiveryImportResult,
+  ExternalEvaluateResponse,
+  ExternalOutcomesResponse,
+} from '../types'
 
 const SAMPLE_API_SHIPMENTS = JSON.stringify(
   [
@@ -43,6 +49,23 @@ const SAMPLE_API_SHIPMENTS = JSON.stringify(
   2
 )
 
+const SAMPLE_OUTCOMES = JSON.stringify(
+  [
+    {
+      master_awb: 'SLM-CONF-1',
+      attempt_outcome: 'success',
+      terminal_state: 'DELIVERED',
+    },
+    {
+      master_awb: 'SLM-EARLY-COD',
+      attempt_outcome: 'customer_unavailable',
+      failure_reason: 'customer_unavailable',
+    },
+  ],
+  null,
+  2
+)
+
 export function DelhiveryCsvModal({
   open,
   onClose,
@@ -58,7 +81,7 @@ export function DelhiveryCsvModal({
   const { pushToast } = useToast()
   const { user, canSupervise } = useAuth()
 
-  const [tab, setTab] = useState<'SHEET' | 'API'>('SHEET')
+  const [tab, setTab] = useState<'SHEET' | 'API' | 'OUTCOMES'>('SHEET')
   const [filename, setFilename] = useState('carrier_shipments.xlsx')
   const [csvText, setCsvText] = useState('')
   const [excelBase64, setExcelBase64] = useState<string | null>(null)
@@ -67,11 +90,13 @@ export function DelhiveryCsvModal({
   const [dragOver, setDragOver] = useState(false)
   const [result, setResult] = useState<DelhiveryImportResult | null>(null)
 
-  // Live API tab states
   const [apiJsonText, setApiJsonText] = useState(SAMPLE_API_SHIPMENTS)
   const [apiMode, setApiMode] = useState<'hybrid' | 'rule'>('hybrid')
   const [apiPersist, setApiPersist] = useState(false)
   const [apiResult, setApiResult] = useState<ExternalEvaluateResponse | null>(null)
+
+  const [outcomeJsonText, setOutcomeJsonText] = useState(SAMPLE_OUTCOMES)
+  const [outcomeResult, setOutcomeResult] = useState<ExternalOutcomesResponse | null>(null)
 
   const importMut = useMutation({
     mutationFn: () =>
@@ -134,6 +159,38 @@ export function DelhiveryCsvModal({
     },
   })
 
+  const outcomeMut = useMutation({
+    mutationFn: async () => {
+      let parsed: unknown
+      try {
+        parsed = JSON.parse(outcomeJsonText)
+      } catch {
+        throw new Error('Outcomes payload must be valid JSON array')
+      }
+      const outcomes = Array.isArray(parsed) ? parsed : [parsed]
+      return submitExternalOutcomes({
+        outcomes: outcomes as Array<Record<string, unknown>>,
+      })
+    },
+    onSuccess: (res) => {
+      setOutcomeResult(res)
+      qc.invalidateQueries({ queryKey: ['shipments'] })
+      qc.invalidateQueries({ queryKey: ['recommendations'] })
+      qc.invalidateQueries({ queryKey: ['summary'] })
+      qc.invalidateQueries({ queryKey: ['analyticsOverview'] })
+      qc.invalidateQueries({ queryKey: ['outcomeScorecard'] })
+      qc.invalidateQueries({ queryKey: ['auditLogs'] })
+      pushToast({
+        tone: 'success',
+        title: `Logged ${res.attempts_logged} ground-truth outcome(s)`,
+        detail: `${res.marked_delivered} delivered · ${res.marked_rto} RTO`,
+      })
+    },
+    onError: (err: Error) => {
+      pushToast({ tone: 'error', title: 'Outcome sync failed', detail: err.message })
+    },
+  })
+
   if (!open) return null
 
   const readFile = async (file: File | undefined) => {
@@ -164,7 +221,7 @@ export function DelhiveryCsvModal({
       <div className="cmd-modal modal-wide" onClick={(e) => e.stopPropagation()}>
         <div className="inspector-head">
           <div>
-            <small className="eyebrow">MILESTONE 2 · EXCEL (.XLSX) / CSV &amp; LIVE DECISION API</small>
+            <small className="eyebrow">INTELLIGENCE SYNC · EXCEL / CSV, DECISION API &amp; OUTCOMES</small>
             <h3>Carrier Sheet Sync &amp; Live API</h3>
           </div>
           <button type="button" className="icon-btn" onClick={onClose} aria-label="Close modal">
@@ -178,14 +235,21 @@ export function DelhiveryCsvModal({
             className={tab === 'SHEET' ? 'pill active' : 'pill'}
             onClick={() => setTab('SHEET')}
           >
-            Excel (.xlsx) &amp; CSV Upload
+            Excel (.xlsx) &amp; CSV Sync
           </button>
           <button
             type="button"
             className={tab === 'API' ? 'pill active' : 'pill'}
             onClick={() => setTab('API')}
           >
-            Live Decision API (/integrations/v1/evaluate)
+            Live Decision API (/v1/evaluate)
+          </button>
+          <button
+            type="button"
+            className={tab === 'OUTCOMES' ? 'pill active' : 'pill'}
+            onClick={() => setTab('OUTCOMES')}
+          >
+            Outcome Feedback (/v1/outcomes)
           </button>
         </div>
 
@@ -194,21 +258,31 @@ export function DelhiveryCsvModal({
             <div className="csv-export-strip">
               <button
                 type="button"
-                className="btn xs"
+                className="btn xs primary"
                 onClick={() =>
                   void downloadAuthenticatedFile(
-                    getDelhiveryExportPath({
-                      batch_id: currentBatchId || undefined,
-                      state: currentState && currentState !== '__ALL__' ? currentState : undefined,
-                      include_history: true,
-                    }),
-                    'smartlm_shipments_delhivery.csv'
+                    getDecisionSheetPath({ fmt: 'xlsx', mode: 'hybrid', batch_id: currentBatchId || undefined }),
+                    'smartlm_decisions_hybrid.xlsx'
                   ).catch((err: Error) =>
-                    pushToast({ tone: 'error', title: 'CSV export failed', detail: err.message })
+                    pushToast({ tone: 'error', title: 'Decision export failed', detail: err.message })
                   )
                 }
               >
-                <Download size={13} /> Export current (.csv)
+                <Download size={13} /> Export AI Decisions (.xlsx)
+              </button>
+              <button
+                type="button"
+                className="btn xs"
+                onClick={() =>
+                  void downloadAuthenticatedFile(
+                    getDecisionSheetPath({ fmt: 'csv', mode: 'hybrid', batch_id: currentBatchId || undefined }),
+                    'smartlm_decisions_hybrid.csv'
+                  ).catch((err: Error) =>
+                    pushToast({ tone: 'error', title: 'Decision export failed', detail: err.message })
+                  )
+                }
+              >
+                <Download size={13} /> Export AI Decisions (.csv)
               </button>
               <button
                 type="button"
@@ -222,7 +296,25 @@ export function DelhiveryCsvModal({
                   )
                 }
               >
-                <FileSpreadsheet size={13} /> Download Excel template (.xlsx)
+                <FileSpreadsheet size={13} /> Template (.xlsx)
+              </button>
+              <button
+                type="button"
+                className="btn xs ghost"
+                onClick={() =>
+                  void downloadAuthenticatedFile(
+                    getDelhiveryExportPath({
+                      batch_id: currentBatchId || undefined,
+                      state: currentState && currentState !== '__ALL__' ? currentState : undefined,
+                      include_history: true,
+                    }),
+                    'smartlm_shipments_delhivery.csv'
+                  ).catch((err: Error) =>
+                    pushToast({ tone: 'error', title: 'CSV export failed', detail: err.message })
+                  )
+                }
+              >
+                <Download size={13} /> Delhivery (.csv)
               </button>
               <button
                 type="button"
@@ -446,6 +538,62 @@ export function DelhiveryCsvModal({
               >
                 <Sparkles size={14} />
                 {apiEvalMut.isPending ? 'Evaluating…' : 'Evaluate JSON Payload'}
+              </button>
+            </div>
+          </div>
+        )}
+
+        {tab === 'OUTCOMES' && (
+          <div className="stack mt-sm">
+            <div className="inline-controls">
+              <span className="mono-chip">POST /integrations/v1/outcomes</span>
+              <span className="muted-note">
+                Feed back courier attempt outcomes &amp; terminal DELIVERED/RTO states so /scorecard and ML retrain on real hub outcomes.
+              </span>
+            </div>
+
+            <textarea
+              className="csv-textarea"
+              rows={7}
+              value={outcomeJsonText}
+              onChange={(e) => setOutcomeJsonText(e.target.value)}
+            />
+
+            {outcomeResult && (
+              <div className="panel slide-down">
+                <small>OUTCOME FEEDBACK SYNC</small>
+                <div className="mix-grid mt-sm">
+                  <div className="mix-cell">
+                    <small>ATTEMPTS LOGGED</small>
+                    <b>{outcomeResult.attempts_logged}</b>
+                  </div>
+                  <div className="mix-cell">
+                    <small>DELIVERED / RTO</small>
+                    <b>
+                      {outcomeResult.marked_delivered} / {outcomeResult.marked_rto}
+                    </b>
+                  </div>
+                  <div className="mix-cell">
+                    <small>NOT FOUND</small>
+                    <b>{outcomeResult.not_found_awbs.length}</b>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            <div className="form-actions">
+              <button type="button" className="btn" onClick={onClose}>
+                Close
+              </button>
+              <button
+                type="button"
+                className="btn primary"
+                disabled={!canSupervise || outcomeMut.isPending}
+                onClick={() => outcomeMut.mutate()}
+                title={!canSupervise ? 'Supervisor or Admin role required' : undefined}
+              >
+                <Upload size={14} />
+                {outcomeMut.isPending ? 'Syncing outcomes…' : 'Submit Outcome Feedback'}
               </button>
             </div>
           </div>

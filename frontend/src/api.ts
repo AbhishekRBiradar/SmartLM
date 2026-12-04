@@ -13,6 +13,7 @@ import type {
   CustomerOption,
   DelhiveryImportResult,
   ExternalEvaluateResponse,
+  ExternalOutcomesResponse,
   OutcomeScorecard,
   Recommendation,
   ShapExplanation,
@@ -360,6 +361,26 @@ export const evaluateExternalApi = (payload: {
   shipments: Array<Record<string, unknown>>
 }) =>
   request<ExternalEvaluateResponse>('/integrations/v1/evaluate', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+
+export function getDecisionSheetPath(params: {
+  fmt: 'csv' | 'xlsx'
+  mode?: 'hybrid' | 'rule'
+  batch_id?: string
+}): string {
+  const qs = new URLSearchParams()
+  if (params.mode) qs.set('mode', params.mode)
+  if (params.batch_id) qs.set('batch_id', params.batch_id)
+  const qStr = qs.toString()
+  return `/integrations/sheets/decisions.${params.fmt}${qStr ? `?${qStr}` : ''}`
+}
+
+export const submitExternalOutcomes = (payload: {
+  outcomes: Array<Record<string, unknown>>
+}) =>
+  request<ExternalOutcomesResponse>('/integrations/v1/outcomes', {
     method: 'POST',
     body: JSON.stringify(payload),
   })

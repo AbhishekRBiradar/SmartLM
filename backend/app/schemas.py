@@ -1,4 +1,5 @@
 from datetime import date, datetime
+from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 
@@ -599,3 +600,25 @@ class ExternalEvaluateResponse(BaseModel):
     persisted: bool
     count: int
     decisions: list[ExternalDecisionOut]
+
+
+class ExternalOutcomeItemIn(BaseModel):
+    master_awb: str = Field(min_length=2, max_length=40)
+    attempt_outcome: Literal["success", "customer_unavailable", "refused", "address_issue"]
+    attempt_date: date | None = None
+    failure_reason: str | None = Field(default=None, max_length=80)
+    rider_id: str | None = Field(default=None, max_length=36)
+    terminal_state: Literal["DELIVERED", "RTO"] | None = None
+
+
+class ExternalOutcomesRequest(BaseModel):
+    outcomes: list[ExternalOutcomeItemIn] = Field(min_length=1, max_length=200)
+
+
+class ExternalOutcomesResponse(BaseModel):
+    processed: int
+    attempts_logged: int
+    marked_delivered: int
+    marked_rto: int
+    not_found_awbs: list[str]
+    updated_awbs: list[str]

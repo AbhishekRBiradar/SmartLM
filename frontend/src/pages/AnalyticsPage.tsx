@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { Link } from 'react-router-dom'
+import { Link, useNavigate } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   Activity,
@@ -119,6 +119,7 @@ function SimpleTooltip({
 }
 
 export default function AnalyticsPage() {
+  const navigate = useNavigate()
   const qc = useQueryClient()
   const { pushToast } = useToast()
   const { theme } = useTheme()
@@ -408,11 +409,12 @@ export default function AnalyticsPage() {
           onClick={() => setActiveTab('AGING_SLA')}
         />
         <Metric
-          label="EST. FAILURE COST SAVED (MODELED)"
-          value={<>₹<AnimatedNumber value={actSum?.estimated_cost_saved} /></>}
-          note={`${actSum?.estimated_failed_attempts_prevented ?? 0} modeled failures × ₹${actSum?.cost_per_failed_attempt ?? 50}`}
+          label="PREVENTIVE INTERVENTIONS"
+          value={<AnimatedNumber value={preventiveCount} />}
+          note={`${actSum?.action_counts['CONFIRM_CUSTOMER'] ?? 0} confirm · ${(actSum?.action_counts['HOLD_WEEKEND_B2B'] ?? 0) + (actSum?.action_counts['HOLD_EARLY'] ?? 0)} hold · View Scorecard →`}
           icon={TrendingUp}
           tone="teal"
+          onClick={() => navigate('/scorecard')}
         />
       </div>
 
