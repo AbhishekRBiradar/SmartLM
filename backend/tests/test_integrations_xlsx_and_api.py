@@ -189,9 +189,9 @@ def test_xlsx_template_and_carrier_sheet_import(int_client):
     assert res["rows_processed"] == 3
     assert res["created_shipments"] == 2
     assert res["mps_shipments"] == 1
-    assert set(res["master_awbs"]) == {"XLSX-901", "XLSX-902"}
+    assert set(res["master_awbs"]) == {"XLSX-901", "XLSX-902-B1"}
 
-    # Verify DB fields including Excel serial dates (45878 -> 2025-08-09, 45881 -> 2025-08-12) and heavy B2BC customer
+    # Verify DB fields including Excel serial dates (45878 -> 2025-08-09, 45881 -> 2025-08-12), heavy B2BC, and sparse cell alignment
     with TestingSession() as db:
         s901 = db.query(Shipment).filter(Shipment.master_awb == "XLSX-901").first()
         assert s901 is not None
@@ -204,6 +204,13 @@ def test_xlsx_template_and_carrier_sheet_import(int_client):
         assert s901.external_source == "excel_xlsx"
         c901 = db.query(Customer).filter(Customer.customer_id == s901.customer_id).first()
         assert c901 is not None and c901.customer_type == "B2BC"
+
+        s902 = db.query(Shipment).filter(Shipment.master_awb == "XLSX-902-B1").first()
+        assert s902 is not None
+        assert s902.weight_kg == 1.4
+        assert s902.payment_mode == "prepaid"
+        c902 = db.query(Customer).filter(Customer.customer_id == s902.customer_id).first()
+        assert c902 is not None and c902.name == "Meera Krishnan" and c902.pincode == "560001"
 
     # 3. Flexible alias CSV import with Status = dispatch_blocked
     csv_payload = (
