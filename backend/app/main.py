@@ -1,3 +1,4 @@
+from contextlib import asynccontextmanager
 from fastapi import FastAPI, Depends
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.orm import Session
@@ -10,12 +11,22 @@ from app.schemas import DashboardSummary
 from app.services.auth import get_current_user
 from app.services.state_machine import ACTIVE_HUB_STATES
 
+settings.validate_startup_configuration()
 init_db()
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    settings.validate_startup_configuration()
+    init_db()
+    yield
+
 
 app = FastAPI(
     title=settings.app_name,
-    version="0.3.0",
-    description="Synthetic last-mile logistics decision-support & operational integrity prototype",
+    version="0.4.0",
+    description="The intelligence layer for last-mile logistics decision orchestration",
+    lifespan=lifespan,
 )
 app.add_middleware(
     CORSMiddleware,

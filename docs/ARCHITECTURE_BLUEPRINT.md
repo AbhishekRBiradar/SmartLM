@@ -2,111 +2,170 @@
 
 > **Positioning:** *THE INTELLIGENCE LAYER FOR LAST-MILE LOGISTICS — Predict the problem. Understand the risk. Recommend the action.*
 
-This document is the architectural and strategic reference for SmartLM AI. It keeps product scope focused strictly on **shipment-level last-mile decision intelligence** without drifting into a standalone TMS, WMS, billing system, parcel tracking portal, or rider payroll platform.
+This document is the architectural and product reference for SmartLM AI across **1) Universal Product Requirements**, **2) Customer Segments & Use Cases**, **3) Multi-Tenant & Multi-Hub Architecture**, **4) Intelligence Engine Design**, **5) Integration Standards**, **6) Deployment & Pricing Models**, and **7) Pilot Strategy & Measurable Business Outcomes**.
+
+It protects one core scope boundary: SmartLM AI sits alongside existing TMS, WMS, and carrier execution software as a **pre-dispatch decision and evaluation layer**—never expanding into billing, full warehouse management, customer parcel tracking portals, or rider payroll.
 
 ---
 
-## 1. Non-Negotiable Product Principles
+## 1. Universal Product Requirements
 
-1. **Stay an Intelligence Layer (Never a Full TMS/WMS):** Existing carrier/enterprise systems remain systems of record for order execution, rider management, warehouse inventory, and billing. SmartLM bridges the gap between *"what status is the parcel in?"* and *"what is the safest, highest-probability next action?"*
-2. **Evidence-Backed Decisions Only:** Every rule or ML/CV addition must target a defined operational failure mode and demonstrate measurable gain on [OutcomeScorecardPage](file:///d:/smartlm/frontend/src/pages/OutcomeScorecardPage.tsx) against an explicit baseline (`Baseline vs SmartLM`), never synthetic cost multipliers.
-3. **Orchestration Over Isolated Scores:** Individual signals (availability probability, RTO risk, CV damage score, MPS box scans, aging/SLA deadlines) are combined in one deterministic-priority pipeline where ML preferences cannot override hard physical safety, completeness, or SLA constraints.
-4. **Carrier-Independent Schema & Access:** Standard CSV/Excel (`.xlsx`) ingestion works immediately for smaller operators; secure REST APIs and webhooks connect mid-sized and enterprise systems using the same core engine.
+Regardless of customer size or carrier stack, SmartLM AI enforces the same non-negotiable functional and engineering standards:
+
+### 1.1 Functional Requirements (All Six Last-Mile Problem Areas)
+| Problem Area | Required Decision Capability | Current Codebase Status |
+|---|---|---|
+| **01 · Premature Delivery** | Detect early arrivals (`hub_arrival < promised_date`), check consent (`yes`/`no`/`unknown`), hold or request confirmation before dispatch | Implemented ([shipment_rules.py](file:///d:/smartlm/backend/app/services/shipment_rules.py), [recommendations.py](file:///d:/smartlm/backend/app/services/recommendations.py)) |
+| **02 · Customer Availability** | Combine receiving weekday schedules (`B2C`, `B2B`, `B2BC`, `B2BR`, `B2BRC`), `sunday_delivery_allowed`, heavy rules (`>= 15 kg`/`bulky`), and probability scoring | Implemented ([ml_predictor.py](file:///d:/smartlm/backend/app/services/ml_predictor.py)) |
+| **03 · Preventable RTO** | Score shipment-level `DELIVERED` vs `RTO` probability strictly from pre-terminal signals and prompt confirmation before retries exhaust | Implemented ([rto_predictor.py](file:///d:/smartlm/backend/app/services/rto_predictor.py)) |
+| **04 · Parcel Damage** | Decode dock images (`PNG` + baseline `JPEG`), compare against heuristics, minimize missed damage (**False-Negative Rate**), and block damaged stock | Implemented ([damage_cv.py](file:///d:/smartlm/backend/app/services/damage_cv.py), [jpeg_codec.py](file:///d:/smartlm/backend/app/services/jpeg_codec.py)) |
+| **05 · Multi-Piece Integrity** | Reconcile child-box scans vs `expected_box_count`, block foreign/excess scans and incomplete manifests, audit split dispatches | Implemented ([dispatch.py](file:///d:/smartlm/backend/app/services/dispatch.py)) |
+| **06 · Aging & SLA Balance** | Enforce `max_hold_days` ceiling and pre-breach `sla_deadline` protection so holds never cross SLA | Implemented ([aging.py](file:///d:/smartlm/backend/app/services/aging.py), [recommendations.py](file:///d:/smartlm/backend/app/services/recommendations.py)) |
+
+### 1.2 Non-Functional & Governance Requirements
+- **Explainability & Auditability:** Every action outputs machine-readable `reason_codes`, human-readable `decision_summary`, SHAP feature drivers, and an immutable `SupervisorAuditLog` entry tied to an authenticated actor.
+- **No Unbypassed Safety Gates:** ML preferences may guide confirmation vs dispatch, **never** override Hard Holds, damaged parcel alerts, incomplete MPS gates, or past-SLA escalations.
+- **PII Minimization:** Core predictions require pincode, segment, dates, payment mode, weight, and attempt outcomes—never phone numbers or street addresses inside ML models, and external validation datasets must strip PII.
+- **Role-Based & Scoped Access:** Separate operator roles (`admin`, `supervisor`, `scanner`) for UI users (`Bearer` tokens) and scoped machine credentials (`X-API-Key`, planned `P2.2`) for external systems, with strict secret enforcement in production (`P2.1`).
+- **Evidence Integrity:** All evaluations separate labeled historical holdouts, controlled CV benchmarks, observed hub gates, and counterfactual policy replays ([outcome_evaluation.py](file:///d:/smartlm/backend/app/services/outcome_evaluation.py))—no fabricated savings figures.
 
 ---
 
-## 2. Target Market Segments & Access Modes
+## 2. Customer Segments & Concrete Use Cases
 
-The intelligence engine stays identical across all segments; only onboarding, integration surface, access control, and configuration scale.
+One shared decision engine powers all four segments; onboarding complexity scales cleanly by customer maturity.
 
-| Segment | Operational Need | Primary Integration Mode | Pilot Hypothesis |
-|---|---|---|---|
-| **Mid-sized Courier Networks** *(Initial Focus)* | Reduce avoidable retries, RTOs, and dock mismatches without an internal ML team | Automated CSV/`.xlsx` imports + REST APIs (`/integrations/v1/*`) + decision sheet export | Fastest path to real-world outcome validation compared to enterprise procurement cycles |
-| **E-commerce & Fulfilment Brands** | Lower COD refusal/RTO exposure and improve early/heavy slot readiness | Order/dispatch evaluation API + confirmation links/webhooks | Measurable pre-dispatch COD confirmation lift |
-| **Large Logistics Enterprises** | Unify siloed predictions across multiple hubs with strict security & SLA rules | Scoped `X-API-Key` APIs, signed webhooks, multi-tenant & multi-hub isolation | Plug-in intelligence over existing TMS/WMS |
-| **Smaller Last-Mile Operators** | Immediate dispatch decisions with zero engineering setup | Drag-and-drop `.xlsx`/`.csv` upload + web console + `/scorecard` | Self-serve operational visibility |
+### 2.1 Mid-Sized Regional Couriers *(Initial Pilot Focus)*
+- **Operational Profile:** 5–40 local hubs, growing multi-piece and COD volume, existing basic dispatch/scan tool, no dedicated ML/CV team.
+- **Primary Access:** Automated `.xlsx`/`.csv` manifest sync + REST Decision API + Decision Sheet export.
+- **Core Use Case:** Hub manager uploads morning inbound manifest (`POST /integrations/sheets/import`), reviews high-RTO / B2B closed-day / incomplete-MPS alerts, exports SmartLM's pre-dispatch action sheet (`GET /integrations/sheets/decisions.xlsx`) for dispatchers, and feeds EOD courier attempt outcomes (`POST /integrations/v1/outcomes`) to track real `/scorecard` lift.
+
+### 2.2 E-Commerce & Direct-to-Consumer / B2B Fulfilment Brands
+- **Operational Profile:** High COD return exposure, high-value/fragile/bulky SKUs, strict brand SLA promises.
+- **Primary Access:** REST Evaluation API (`POST /integrations/v1/evaluate`), confirmation links & webhooks (`P2.3`), Outcome Feedback API.
+- **Core Use Case:** Before handing COD or bulky orders to a 3PL for OFD, order ops calls `/v1/evaluate` (`persist=false` or `true`), triggers customer slot confirmation links (`accept_early` / `keep_promised` / `reschedule`) on high-RTO or heavy shipments (`P2.3`), and only releases confirmed loads onto morning routes.
+
+### 2.3 Large Logistics Enterprises
+- **Operational Profile:** Hundreds of hubs, established enterprise TMS/WMS, existing siloed RTO or tracking tools, strict InfoSec requirements.
+- **Primary Access:** Scoped machine-to-machine `X-API-Key` (`P2.2`), replay-protected webhooks (`P2.3`), multi-tenant & multi-hub deployment (`P3`), PostgreSQL cluster.
+- **Core Use Case:** Enterprise TMS posts pre-OFD payloads per hub into SmartLM to unify availability, RTO, dock CV damage checks, and MPS integrity into one governed next-action gate while keeping all master records inside their existing TMS.
+
+### 2.4 Smaller Last-Mile Operators & Franchise Partners
+- **Operational Profile:** 1–3 delivery centers, spreadsheet-driven dispatch, zero engineering staff.
+- **Primary Access:** Web UI drag-and-drop `.xlsx`/`.csv` sync + printable run-sheets & 4×6 labels ([pdf_export.py](file:///d:/smartlm/backend/app/services/pdf_export.py)) + `/scorecard`.
+- **Core Use Case:** Franchise supervisor drops a carrier dispatch export (e.g., 117-column Delhivery CSV or `.xlsx` sheet) in [ShipmentsPage](file:///d:/smartlm/frontend/src/pages/ShipmentsPage.tsx), immediately sees which parcels are early, closed on Saturday/Sunday, or missing child boxes, and prints grouped rider sheets.
 
 ---
 
-## 3. Competitive Differentiation
+## 3. Multi-Tenant & Multi-Hub Architecture
 
-SmartLM does not claim to invent RTO scoring, NDR messaging, or parcel computer vision (systems such as Delhivery SmartNDR, ClickPost, Wayfair Tarragon, and PackageX already address individual workflows). SmartLM differentiates around four combined capabilities:
+A core architectural boundary separates **Tenants** (external customer organizations) from **Hubs** (operating centers inside one tenant):
 
-1. **Pre-Attempt Decisioning Before Failure:** Predicts availability, schedule closed-days, heavy-load confirmation requirements, and early-arrival mismatches *before* the first failed attempt rather than only reacting post-NDR.
-2. **Unified Multi-Risk Orchestration:** Routes Safety/Damage → SLA/Aging → MPS Completeness → Schedule/Heavy/Early Rules → Availability & RTO ML through one ordered pipeline ([recommendations.py](file:///d:/smartlm/backend/app/services/recommendations.py)) returning one unambiguous action (`DISPATCH_TODAY`, `HOLD_EARLY`, `HOLD_WEEKEND_B2B`, `CONFIRM_CUSTOMER`, `RESOLVE_PIECES`, `INSPECT_DAMAGE`, `ESCALATE_AGING`).
-3. **Granular Segment & Customer Schedule Rules:** Differentiates `B2C`, `B2B`, `B2BC`, `B2BR`, and `B2BRC` accounts plus per-customer overrides (`sunday_delivery_allowed`, `accepts_early_delivery`, `accepts_heavy_deliveries`, custom weekday arrays) ([shipment_rules.py](file:///d:/smartlm/backend/app/services/shipment_rules.py)).
-4. **Closed-Loop Outcome Accountability:** Pairs pre-dispatch recommendations with EOD ground-truth outcome ingestion (`POST /integrations/v1/outcomes`) and source-isolated validation (`All | Imported Carrier Only | Synthetic Demo`) ([outcome_evaluation.py](file:///d:/smartlm/backend/app/services/outcome_evaluation.py)).
+```mermaid
+flowchart TD
+    T1["Tenant A (Regional Courier Corp)"] --> H1["Hub A1 (HUB-BLR-01)"]
+    T1 --> H2["Hub A2 (HUB-HYD-02)"]
+    T2["Tenant B (E-Commerce Fulfillment Co)"] --> H3["Hub B1 (HUB-MUM-01)"]
+
+    H1 --> Q1["Scoped Shipments, Batches, CV, Recs"]
+    H2 --> Q2["Scoped Shipments, Batches, CV, Recs"]
+    H3 --> Q3["Isolated Schema / Tenant Key / Priors"]
+```
+
+### 3.1 Current State vs Planned `P3` Isolation Model
+- **Implemented Today (Single-Tenant / Single-Hub Default):** Queries operate on one workspace database (`HUB-BLR-01` default hub), while separating `external` vs `synthetic` cohorts cleanly via `Shipment.external_source` ([outcome_evaluation.py](file:///d:/smartlm/backend/app/services/outcome_evaluation.py)).
+- **Target `P3` Multi-Tenant Design:**
+  - `tenant_id` column + index on every core entity (`users`, `service_api_keys`, `hub_operations`, `customers`, `shipments`, `dispatch_batches`, `recommendations`, `cv_inspections`, `supervisor_audit_logs`) enforced at repository/dependency layer.
+  - Per-tenant ML model cache key `(tenant_id, db_url, record_count)` so Customer A's RTO/pincode priors never leak into Customer B.
+  - Configurable `TenantPolicy` thresholds: `heavy_weight_kg` (default `15.0`), `max_hold_days` (default `5`), `sla_grace_days` (default `1`), `rto_decision_threshold`, `early_prob_cutoff` (`0.70`), and segment weekday defaults.
+- **Target `P3` Multi-Hub Design (Within One Tenant):**
+  - Operators and `ServiceApiKey` credentials carry optional `allowed_hub_ids` (`["HUB-BLR-01"]` or `["*"]` for tenant admins).
+  - Queue listings, hub congestion capacity (`max_capacity_units`), batch creation, and `/scorecard` support `?hub_id=...` slicing within the authenticated tenant.
 
 ---
 
 ## 4. Three-Layer Intelligence Engine Design
 
-### Layer 1 · Prediction Intelligence
-- **Customer Availability Model ([ml_predictor.py](file:///d:/smartlm/backend/app/services/ml_predictor.py)):** Chronological 80/20 zero-leak L2 Logistic Regression across 10 features (segment, receiving weekday with `sunday_delivery_allowed`, COD, early arrival, MPS, prior train-only customer & pincode Empirical-Bayes priors) with exact Linear SHAP feature attribution.
-- **Preventable RTO Model ([rto_predictor.py](file:///d:/smartlm/backend/app/services/rto_predictor.py)):** Dedicated chronological 80/20 shipment-level `DELIVERED` vs `RTO` classifier using strictly pre-terminal attempts (`ordered_att[:-1]`) and `F-beta (beta=1.25)` threshold calibration on training predictions.
-- **Parcel Damage Vision Model ([damage_cv.py](file:///d:/smartlm/backend/app/services/damage_cv.py), [jpeg_codec.py](file:///d:/smartlm/backend/app/services/jpeg_codec.py)):** Pure-Python PNG and baseline JPEG (`SOF0`) pixel decoder extracting luminance, edge gradient, dark stain, patch anomaly, and color-shift features with `F-1.5` False-Negative minimization and live ground-truth dock verification (`POST /advanced/cv/inspections/{id}/verify`).
+```mermaid
+flowchart LR
+    I["Inputs: Sheet (.xlsx/.csv) / API JSON / Dock Photo / Customer Response"] --> S1
+    subgraph Orchestrator ["Decision Orchestration Core (_evaluate_shipment_core)"]
+      S1["Stage 1: Hard Constraints (Held, CV Damage, SLA/Aging, Missing MPS Pieces)"] --> S2
+      S2["Stage 2: Customer Schedule & Heavy/Early Policy (B2C/B2B/B2BC/B2BR/B2BRC)"] --> S3
+      S3["Stage 3: Hybrid ML Risk Gate (Availability Prob + Zero-Leak RTO Tier + COD)"]
+    end
+    S3 --> O["Action: DISPATCH_TODAY | HOLD_EARLY | HOLD_WEEKEND_B2B | CONFIRM_CUSTOMER | RESOLVE_PIECES | INSPECT_DAMAGE | ESCALATE_AGING"]
+    O --> E["Feedback Loop: /integrations/v1/outcomes + /advanced/cv/.../verify -> /evaluation/scorecard"]
+```
 
-### Layer 2 · Operational Intelligence
-- **Dispatch & Multi-Piece Integrity ([dispatch.py](file:///d:/smartlm/backend/app/services/dispatch.py)):** Child-piece scan completeness, foreign/excess barcode anomaly capture, batch closure gate (`BATCH_CLOSURE_BLOCKED`), audited split dispatch, and PDF run-sheet/label exports ([pdf_export.py](file:///d:/smartlm/backend/app/services/pdf_export.py)).
-- **Aging, SLA & Congestion ([aging.py](file:///d:/smartlm/backend/app/services/aging.py), [advanced_intel.py](file:///d:/smartlm/backend/app/services/advanced_intel.py)):** Tracks `hub_age_days`, `max_hold_days` cap, and pre-breach `sla_deadline` enforcement (`today < s.sla_deadline` guard on holds; `SLA_DUE_TODAY_EXPEDITE` urgency).
-
-### Layer 3 · Decision Orchestration & Evaluation
-- **Unified Pipeline (`_evaluate_shipment_core`):** Evaluates both batch hub loads and stateless external API payloads through identical Stage 1–3 logic (`hybrid` vs `rule` mode).
-- **Measurable Scorecard & Validation (`GET /evaluation/scorecard`, `GET /evaluation/validation-report`):** Audits schema coverage (Workstream A), RTO feasibility & calibration (Workstream B), PNG/JPEG live CV False-Negative Rate (Workstream C), and Baseline-vs-SmartLM 6-area metrics (Workstream D).
+| Layer | Purpose | Implemented Components |
+|---|---|---|
+| **1 · Prediction Intelligence** | Estimate single-attempt success, shipment-level RTO, and visual parcel defect risk | • Availability LR + Linear SHAP ([ml_predictor.py](file:///d:/smartlm/backend/app/services/ml_predictor.py))<br>• Chronological RTO LR + `F-beta` threshold ([rto_predictor.py](file:///d:/smartlm/backend/app/services/rto_predictor.py))<br>• Pure-Python PNG/JPEG Vision LR + `F-1.5` FNR threshold ([damage_cv.py](file:///d:/smartlm/backend/app/services/damage_cv.py)) |
+| **2 · Operational Intelligence** | Guard physical parcel completeness, SLA headroom, and hub dock congestion | • MPS piece scan & anomaly gates ([dispatch.py](file:///d:/smartlm/backend/app/services/dispatch.py))<br>• Aging/SLA tiers ([aging.py](file:///d:/smartlm/backend/app/services/aging.py))<br>• Congestion & 7D forecast ([advanced_intel.py](file:///d:/smartlm/backend/app/services/advanced_intel.py)) |
+| **3 · Decision Orchestration & Scorecard** | Produce one auditable action without letting ML override hard constraints; verify against baselines | • Unified `_evaluate_shipment_core` (`rule` vs `hybrid`)<br>• 6-area Scorecard & Workstream A–D Audit ([outcome_evaluation.py](file:///d:/smartlm/backend/app/services/outcome_evaluation.py)) |
 
 ---
 
 ## 5. Integration Standards (Carrier-Independent)
 
-| Flow | Endpoint / Mechanism | Current Status |
+### 5.1 Canonical Normalized Ingestion Schema
+Any carrier export (Delhivery 117-col CSV, custom `.xlsx` workbook, or REST JSON payload) normalizes into SmartLM's core intelligence fields:
+
+| Domain | Canonical Required / Optional Fields | Alias Examples Supported (`delhivery_csv.py`) |
 |---|---|---|
-| **Spreadsheet Sync (`.xlsx` / `.csv` / `.tsv`)** | `POST /integrations/sheets/import`, `GET /integrations/sheets/template.xlsx`, `/integrations/delhivery/*` | Implemented ([xlsx_parser.py](file:///d:/smartlm/backend/app/services/xlsx_parser.py), [delhivery_csv.py](file:///d:/smartlm/backend/app/services/delhivery_csv.py)) |
-| **Live Pre-Dispatch Decision API** | `POST /integrations/v1/evaluate` (`persist=false` stateless or `persist=true`) | Implemented ([external_api.py](file:///d:/smartlm/backend/app/services/external_api.py)) |
-| **Actionable Decision Sheet Export** | `GET /integrations/sheets/decisions.xlsx` & `.csv` | Implemented |
-| **Closed-Loop Outcome Feedback** | `POST /integrations/v1/outcomes` | Implemented |
-| **Machine Auth (`X-API-Key`)** | Scoped hashed service keys with expiry/rotation/revocation | Planned (`P2.2`) |
-| **Customer Links & Webhooks** | Signed single-use confirmation links + HMAC anti-replay webhook | Planned (`P2.3`) |
+| **Identity** | `master_awb` *(required)*, `waybill`, `order_id`, `batch_id` | `AWB`, `Waybill`, `Tracking ID`, `Master AWB`, `Dispatch Num` |
+| **Dates & SLA** | `hub_arrival_date`, `promised_date`, `sla_deadline` | `Incoming date`, `EDD`, `Promise Date`, `Internal Promise`, `SLA` + Excel serials |
+| **Customer & Schedule** | `customer_name`, `customer_type` (`B2C`/`B2B`/`B2BC`/`B2BR`/`B2BRC`), `pincode`, `receiving_days`, `accepts_early_delivery` | `Client`, `Consignee`, `Segment`, `Type`, `PIN`, `Zip` |
+| **Parcel & Payment** | `payment_mode` (`prepaid`/`cod`), `cod_amount`, `weight_kg`, `expected_box_count`, `shipment_type` | `Payment Type`, `COD`, `Weight (kg)`, `Boxes`, `MPS Count` |
+| **Telemetry & CV** | `prior_attempts[]`, `scanned_box_count`, `cv_condition_grade` / image bytes (`PNG` / baseline `JPEG`) | `Attempt Count`, `Current Status`, `/advanced/cv/inspect` |
+
+### 5.2 API Contracts & Security Roadmap (`P2.1 → P2.3`)
+- **Implemented APIs:**
+  - `POST /integrations/sheets/import`, `GET /integrations/sheets/template.xlsx`, `GET /integrations/sheets/decisions.{csv,xlsx}`, `/integrations/delhivery/*`
+  - `POST /integrations/v1/evaluate` (`persist=false` stateless or `persist=true`)
+  - `POST /integrations/v1/outcomes` (EOD `DELIVERED` / `RTO` / attempt feedback)
+  - `POST /advanced/cv/inspect`, `POST /advanced/cv/inspections/{id}/verify`
+- **Controlled Security Upgrades (Next Before External Exposure):**
+  - `P2.1` **Production Config Guard:** Require non-placeholder `AUTH_SECRET_KEY` (`>= 32` chars) when `app_env=production`; gate demo user seeding.
+  - `P2.2` **Machine Auth (`X-API-Key`):** SHA-256 hashed service keys, strict permission scopes (a scanner key cannot administer keys or override holds), expiration, revocation, rotation, and `apikey:` audit attribution.
+  - `P2.3` **Customer Confirmation Links & Webhooks:** Signed, expiring, single-use tokens (`/contacts/confirm/{token}`) with **Accept early delivery / Keep promised date / Request alternate date**, plus HMAC-verified anti-replay webhook (`/integrations/v1/webhooks/customer-response`). Responses update SmartLM decision inputs—never auto-bypassing MPS, CV damage, or SLA constraints.
 
 ---
 
-## 6. Multi-Tenant & Multi-Hub Target Architecture (`P3`)
+## 6. Deployment & Pricing Models *(Hypotheses to Validate)*
 
-Multi-tenant and multi-hub boundaries serve different operational purposes and must remain strictly separated:
+### 6.1 Deployment Options
+1. **Self-Hosted Container Stack (`Implemented Blueprint`):** `docker-compose.yml` running PostgreSQL 16 + FastAPI/Uvicorn backend + Nginx static SPA (ideal for mid-sized/enterprise data residency). *(Verified in CI syntax check; requires healthy Docker/Linux host for live Postgres validation.)*
+2. **Dedicated Single-Tenant Cloud Instance (`P2.1+`):** Managed FastAPI + Postgres deployment per enterprise pilot with dedicated `AUTH_SECRET_KEY`, `X-API-Key` credentials, and S3/blob image storage if full-res photos are retained.
+3. **Multi-Tenant Shared API SaaS (`P3` Target):** Isolated `tenant_id` schemas/rows with self-serve `.xlsx` dashboard + tiered API throughput.
 
-- **Tenant (`tenant_id`):** Represents a distinct external customer organization (courier company A vs fulfilment brand B). Every database entity (`users`, `api_keys`, `customers`, `shipments`, `batches`, `recommendations`, `cv_inspections`, `audit_logs`), threshold setting (`heavy_weight_kg`, `max_hold_days`, `rto_threshold`), ML model prior cache, and `/evaluation/*` report must enforce strict `tenant_id` isolation.
-- **Hub (`hub_id`):** Represents physical last-mile centers belonging to one tenant (`HUB-BLR-01`, `HUB-DEL-02`, etc.). Scopes queue views, batch consolidation, congestion thresholds, and hub-assigned operator/scanner permissions within that tenant.
+### 6.2 Conceptual Pricing Tiers *(Hypotheses — Not Validated Revenue Economics)*
+| Tier | Target Customer | Access Pattern | Conceptual Billing Basis |
+|---|---|---|---|
+| **Starter / Ops Desk** | Small last-mile operators | Web console + manual `.xlsx`/`.csv` upload & decision export | Flat monthly workspace tier *(up to capped monthly shipments)* |
+| **Growth / API** | Mid-sized couriers & e-commerce brands | Automated sheets + `/v1/evaluate` + `/v1/outcomes` + confirmation links (`P2.3`) | Base platform fee + per-evaluated-shipment volume tier |
+| **Enterprise / Multi-Hub** | Large logistics networks | Custom SLA/segment rules, multi-hub RBAC, scoped keys, dedicated hosting | Annual per-hub license + custom integration/SLA support |
+
+> Actual pricing and unit ROI must only be set after measuring pilot intervention costs (e.g., WhatsApp message cost + dock inspection effort) against verified reductions in failed attempts and preventable RTOs.
 
 ---
 
-## 7. Security & Controlled Engineering Roadmap (`P2 → P3`)
+## 7. Pilot Strategy & Measurable Business Outcomes
 
-All remaining engineering work follows strict dependency order:
+SmartLM enters each customer pilot through four gated validation phases—**no phase claims operational savings unless outcome evidence proves it:**
 
-| Stage | Scope | Status |
+### 7.1 Four-Stage Pilot Execution
+1. **Phase 1 — Historical Data Audit (`Workstream A`):** Ingest 30–60 days of anonymized historical `.xlsx`/`.csv` exports (PII stripped). Verify field completeness (`promised_date`, `sla_deadline`, `weight_kg`, `pincode`, attempt outcomes) via `GET /evaluation/validation-report?source=external`.
+2. **Phase 2 — Chronological Out-of-Sample Backtest (`Workstreams B & C`):** Run chronological 80/20 `RTO` and `Availability` evaluation plus labeled `PNG`/`JPEG` dock photo benchmarking (`live_dock_summary`). Gate criteria: verify Precision, Recall, Calibration, and CV **False-Negative Rate** cleanly beat the naive baseline before touching live freight.
+3. **Phase 3 — Shadow Scoring (2 Weeks):** Score daily live manifests via `.xlsx` or `POST /integrations/v1/evaluate` (`persist=false` or shadow recommendations) without blocking routes; compare SmartLM recommendations vs actual operator choices and EOD outcomes (`/v1/outcomes`).
+4. **Phase 4 — Gated Operational Intervention (2–4 Weeks):** Enable supervisor actioning on `HOLD_EARLY`, `HOLD_WEEKEND_B2B`, `CONFIRM_CUSTOMER`, `RESOLVE_PIECES`, `INSPECT_DAMAGE`, and `ESCALATE_AGING`, tracking Baseline vs SmartLM in `/scorecard`.
+
+### 7.2 Core Pilot Success Metrics (Tracked in `/scorecard`)
+| Intelligence Area | Metric Tracked | Honest Baseline Comparison |
 |---|---|---|
-| **M1–M5 Foundation** | 6-area Scorecard, `.xlsx`/Live APIs, zero-leak ML/RTO/CV tuning, JPEG decode, Workstreams A–D audit | Implemented |
-| **`P2.1` Production Security** | Remove production default `AUTH_SECRET_KEY` fallback; add `app_env` and strict startup validation | Next |
-| **`P2.2` Machine-to-Machine `X-API-Key`** | Hashed `ServiceApiKey` store, scoped permissions, expiration, rotation, revocation, actor audit logs | Planned |
-| **`P2.3` Confirmation Links & Webhooks** | Signed, expiring, single-use confirmation tokens (`accept_early` / `keep_promised` / `reschedule`) + replay-protected inbound webhook updating decision inputs (not bypassing safety gates) | Planned |
-| **`P3` Multi-Tenant, Multi-Hub & Perf** | `tenant_id` + `hub_id` isolation, configurable per-tenant thresholds, Vite route code-splitting, live Postgres soak testing | Planned |
-
----
-
-## 8. Pilot Strategy & Conceptual Commercial Models *(Hypotheses to Validate)*
-
-- **Pilot Flow:** Start with 30–60 days of anonymized historical `.csv`/`.xlsx` records (`Workstream A` field audit) → run chronological out-of-sample `RTO` and `Availability` backtests (`Workstream B` & `D`) → verify CV false-negative rate on labeled PNG/JPEG photos (`Workstream C`) → shadow-score live daily manifests before gating dispatch actions.
-- **Deployment Models (Planned):** Self-hosted containerized stack ([docker-compose.yml](file:///d:/smartlm/docker-compose.yml): PostgreSQL 16 + FastAPI + Nginx) or managed single-tenant / multi-tenant API SaaS.
-- **Conceptual Pricing Models (Unvalidated Hypotheses):** Per-evaluated-shipment API tier for e-commerce/mid-sized couriers; per-active-hub + SLA module licensing for enterprise networks. Actual unit economics will only be calculated after measuring real intervention costs alongside verified pilot outcomes.
-
----
-
-## 9. Measurable Success Criteria Across All 6 Problem Areas
-
-| Problem Area | Primary Operational Metric | Verification Basis |
-|---|---|---|
-| **01 · Premature Delivery** | Unconsented early dispatches intercepted | Stored arrival/promised dates + confirmation responses |
-| **02 · Customer Availability** | Availability-failure capture Recall & dispatched failure rate | Labeled `DeliveryAttempt` outcomes |
-| **03 · Preventable RTO** | Holdout RTO Precision, Recall, F1, calibration, feasible pre-RTO catches | Chronological 80/20 holdout & EOD `/v1/outcomes` |
-| **04 · Parcel Damage** | Precision, Recall, and explicit **False-Negative Rate (`FN / (TP + FN)`)** | Controlled benchmark + live `verified_damaged` feedback |
-| **05 · Multi-Piece Mismatch** | Incomplete MPS dispatches & foreign/excess anomalies intercepted | Dock scan gates & `BATCH_CLOSURE_BLOCKED` audit logs |
-| **06 · Aging & SLA Balance** | SLA-risking holds avoided vs unnecessary holds prevented | Active queue replay & historical SLA completion dates |
+| **01 · Premature Delivery** | Unconsented early dispatches intercepted | vs always dispatching on hub arrival |
+| **02 · Customer Availability** | Failed-attempt Recall & dispatched attempt failure rate | vs unscheduled always-OFD dispatch |
+| **03 · Preventable RTO** | Holdout RTO Precision, Recall, F1, ROC-AUC, feasible retry catches | vs `0` pre-OFD RTO screening |
+| **04 · Parcel Damage** | Damage Precision, Recall, and **False-Negative Rate** (PNG + JPEG) | vs non-ML pixel heuristic & `0` auto Hard Holds |
+| **05 · Multi-Piece Mismatch** | Incomplete MPS loads & foreign/excess box anomalies intercepted | vs master-AWB-only manifest dispatch |
+| **06 · Aging & SLA Balance** | Risky naive holds avoided vs unnecessary holds prevented | vs blind hold / unprioritized FIFO aging |

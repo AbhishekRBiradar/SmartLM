@@ -84,7 +84,7 @@ def create_access_token(user: User, *, ttl_minutes: int | None = None) -> tuple[
         ).encode("utf-8")
     )
     signing_input = f"{header}.{payload}".encode("ascii")
-    sig = hmac.new(settings.auth_secret_key.encode("utf-8"), signing_input, hashlib.sha256).digest()
+    sig = hmac.new(settings.effective_auth_secret.encode("utf-8"), signing_input, hashlib.sha256).digest()
     return f"{header}.{payload}.{_b64url_encode(sig)}", ttl * 60
 
 
@@ -95,7 +95,7 @@ def decode_access_token(token: str) -> dict:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Malformed bearer token")
     header_b64, payload_b64, sig_b64 = parts
     signing_input = f"{header_b64}.{payload_b64}".encode("ascii")
-    expected_sig = hmac.new(settings.auth_secret_key.encode("utf-8"), signing_input, hashlib.sha256).digest()
+    expected_sig = hmac.new(settings.effective_auth_secret.encode("utf-8"), signing_input, hashlib.sha256).digest()
     try:
         actual_sig = _b64url_decode(sig_b64)
         payload = json.loads(_b64url_decode(payload_b64).decode("utf-8"))
@@ -150,7 +150,9 @@ def create_user(
 
 
 def ensure_default_users(db: Session) -> None:
-    """Idempotently create default demo accounts for admin, supervisor, and dock scanner."""
+    """Idempotently create default demo accounts only when demo user seeding is enabled."""
+    if not settings.demo_users_enabled:
+        return
     existing = {u.username for u in db.query(User.username).all()}
     added = False
     for user_id, username, full_name, role, raw_pw in _DEFAULT_USERS:
