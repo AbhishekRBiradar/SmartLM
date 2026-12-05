@@ -1974,7 +1974,8 @@ section {
   transition: border-color 0.16s ease, background 0.16s ease;
 }
 
-.auth-role-btn:hover {
+.auth-role-btn:hover,
+.auth-role-btn.active {
   border-color: var(--accent);
   background: var(--surface-hover);
 }

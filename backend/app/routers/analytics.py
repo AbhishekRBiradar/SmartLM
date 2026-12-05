@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from sqlalchemy.orm import Session, joinedload
 from app.clock import get_today
 from app.config import settings
@@ -11,12 +11,17 @@ from app.schemas import (
     ApplyRecommendationRequest,
     CVInspectionOut,
     CVInspectRequest,
+    ConfirmationLinkOut,
+    ConfirmationPromptOut,
+    CreateConfirmationLinkRequest,
+    CustomerConfirmationResultOut,
     CustomerContactOut,
     GenerateRecommendationsRequest,
     RecommendationOut,
     ShapExplanationOut,
     SimulateBatchContactsRequest,
     SimulateContactRequest,
+    SubmitConfirmationRequest,
     VerifyCVInspectionRequest,
 )
 from app.services.advanced_intel import (
@@ -27,6 +32,11 @@ from app.services.advanced_intel import (
     verify_cv_inspection,
 )
 from app.services.aging import get_aging_priority_queue
+from app.services.confirmations import (
+    create_confirmation_link,
+    get_confirmation_prompt,
+    submit_confirmation_link,
+)
 from app.services.customer_sim import (
     list_contacts,
     simulate_batch_contacts,
@@ -205,6 +215,58 @@ def simulate_batch(
     ids = {c.contact_id for c in contacts}
     all_rows = list_contacts(db, limit=max(100, len(contacts) * 2))
     return [r for r in all_rows if r["contact_id"] in ids]
+
+
+@router.post("/contacts/confirm-links", response_model=ConfirmationLinkOut, status_code=201)
+def issue_customer_confirmation_link(
+    payload: CreateConfirmationLinkRequest,
+    response: Response,
+    principal: AuthPrincipal = Depends(
+        require_principal(
+            allowed_roles=("supervisor", "admin"),
+            allowed_scopes=("confirmations:write", "evaluate:write"),
+        )
+    ),
+    db: Session = Depends(get_db),
+):
+    response.headers["Cache-Control"] = "no-store"
+    return create_confirmation_link(
+        db,
+        shipment_id=payload.shipment_id,
+        channel=payload.channel,
+        actor=principal.actor_label,
+        ttl_hours=payload.ttl_hours,
+        proposed_early_date=payload.proposed_early_date,
+        base_url=payload.base_url,
+        revoke_previous=payload.revoke_previous,
+    )
+
+
+@router.get("/contacts/confirm/{token}", response_model=ConfirmationPromptOut)
+def preview_customer_confirmation_link(
+    token: str,
+    response: Response,
+    db: Session = Depends(get_db),
+):
+    response.headers["Cache-Control"] = "no-store"
+    return get_confirmation_prompt(db, token)
+
+
+@router.post("/contacts/confirm/{token}", response_model=CustomerConfirmationResultOut)
+def submit_customer_confirmation(
+    token: str,
+    payload: SubmitConfirmationRequest,
+    response: Response,
+    db: Session = Depends(get_db),
+):
+    response.headers["Cache-Control"] = "no-store"
+    return submit_confirmation_link(
+        db,
+        token,
+        preference=payload.preference,
+        requested_date=payload.requested_date,
+        note=payload.note,
+    )
 
 
 def _build_overview(db: Session, *, force_retrain: bool = False) -> dict:

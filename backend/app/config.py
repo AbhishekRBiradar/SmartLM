@@ -1,3 +1,5 @@
+import hashlib
+import hmac
 import secrets
 from functools import lru_cache
 from pydantic import PrivateAttr
@@ -34,6 +36,10 @@ class Settings(BaseSettings):
     auth_secret_key: str | None = None
     auth_token_ttl_minutes: int = 720
     allow_default_demo_users: bool | None = None
+    webhook_signing_secret: str | None = None
+    webhook_replay_window_seconds: int = 300
+    confirmation_token_ttl_hours: int = 48
+    public_base_url: str = ""
     cors_origins: str = (
         "http://localhost:5173,http://127.0.0.1:5173,"
         "http://localhost:3000,http://127.0.0.1:3000,http://localhost"
@@ -61,6 +67,25 @@ class Settings(BaseSettings):
         return explicit if explicit else self._ephemeral_dev_secret
 
     @property
+    def confirmation_signing_key(self) -> bytes:
+        return hmac.new(
+            self.effective_auth_secret.encode("utf-8"),
+            b"smartlm:customer-confirm:v1",
+            hashlib.sha256,
+        ).digest()
+
+    @property
+    def effective_webhook_secret(self) -> str:
+        explicit = (self.webhook_signing_secret or "").strip()
+        if explicit:
+            return explicit
+        return hmac.new(
+            self.effective_auth_secret.encode("utf-8"),
+            b"smartlm:webhook-signing:v1",
+            hashlib.sha256,
+        ).hexdigest()
+
+    @property
     def cors_origin_list(self) -> list[str]:
         return [o.strip() for o in self.cors_origins.split(",") if o.strip()]
 
@@ -75,6 +100,18 @@ class Settings(BaseSettings):
 
         if self.max_hold_days < 1 or not (0.1 <= self.congestion_threshold <= 1.0):
             raise RuntimeError("Invalid operational thresholds: check MAX_HOLD_DAYS and CONGESTION_THRESHOLD")
+
+        if not (30 <= self.webhook_replay_window_seconds <= 3600):
+            raise RuntimeError("WEBHOOK_REPLAY_WINDOW_SECONDS must be between 30 and 3600 seconds")
+
+        if not (1 <= self.confirmation_token_ttl_hours <= 720):
+            raise RuntimeError("CONFIRMATION_TOKEN_TTL_HOURS must be between 1 and 720 hours")
+
+        raw_webhook = (self.webhook_signing_secret or "").strip()
+        if self.is_production and raw_webhook:
+            lowered_wh = raw_webhook.lower()
+            if any(m in lowered_wh for m in _INSECURE_SECRET_MARKERS) or len(raw_webhook) < 32 or len(set(raw_webhook)) < 12:
+                raise RuntimeError("WEBHOOK_SIGNING_SECRET in production/staging must be strong and non-placeholder")
 
         raw_secret = (self.auth_secret_key or "").strip()
         if self.is_production:

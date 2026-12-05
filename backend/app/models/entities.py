@@ -214,5 +214,33 @@ class ServiceApiKey(Base):
     last_used_endpoint: Mapped[str | None] = mapped_column(String(120), nullable=True)
 
 
+class CustomerConfirmationToken(Base):
+    __tablename__ = "customer_confirmation_tokens"
+    token_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    shipment_id: Mapped[str] = mapped_column(ForeignKey("shipments.shipment_id"), nullable=False, index=True)
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True, nullable=False, index=True)
+    channel: Mapped[str] = mapped_column(String(16), default="whatsapp")
+    proposed_early_date: Mapped[object | None] = mapped_column(Date, nullable=True)
+    allowed_preferences: Mapped[list] = mapped_column(JSON, default=list)
+    created_by: Mapped[str] = mapped_column(String(120), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    used_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    response_choice: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    requested_date: Mapped[object | None] = mapped_column(Date, nullable=True)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class WebhookDeliveryReceipt(Base):
+    __tablename__ = "webhook_delivery_receipts"
+    delivery_id: Mapped[str] = mapped_column(String(120), primary_key=True)
+    source: Mapped[str] = mapped_column(String(40), default="webhook")
+    event_type: Mapped[str] = mapped_column(String(40), default="customer_response")
+    shipment_id: Mapped[str | None] = mapped_column(ForeignKey("shipments.shipment_id"), nullable=True, index=True)
+    payload_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    event_timestamp: Mapped[int] = mapped_column(Integer, nullable=False)
+    received_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+
+
 Index("ix_shipments_state_promised", Shipment.lifecycle_state, Shipment.promised_date)
 Index("ix_shipments_arrival_state", Shipment.hub_arrival_date, Shipment.lifecycle_state)

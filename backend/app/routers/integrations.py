@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from fastapi.responses import Response
 from sqlalchemy.orm import Session
 from app.database import get_db
@@ -10,8 +10,10 @@ from app.schemas import (
     ExternalOutcomesRequest,
     ExternalOutcomesResponse,
     SheetImportRequest,
+    WebhookCustomerResponseOut,
 )
 from app.services.auth import AuthPrincipal, require_principal
+from app.services.confirmations import verify_and_process_customer_webhook
 from app.services.delhivery_csv import (
     DELHIVERY_COLUMNS,
     export_delhivery_csv,
@@ -220,4 +222,22 @@ def ingest_outcomes_api(
         db,
         outcomes=payload.outcomes,
         actor=principal.actor_label,
+    )
+
+
+@router.post("/v1/webhooks/customer-response", response_model=WebhookCustomerResponseOut)
+async def customer_response_webhook(
+    request: Request,
+    x_smartlm_timestamp: str | None = Header(default=None, alias="X-SmartLM-Timestamp"),
+    x_smartlm_delivery_id: str | None = Header(default=None, alias="X-SmartLM-Delivery-Id"),
+    x_smartlm_signature: str | None = Header(default=None, alias="X-SmartLM-Signature"),
+    db: Session = Depends(get_db),
+):
+    raw_body = await request.body()
+    return verify_and_process_customer_webhook(
+        db,
+        raw_body=raw_body,
+        timestamp_header=x_smartlm_timestamp,
+        delivery_id_header=x_smartlm_delivery_id,
+        signature_header=x_smartlm_signature,
     )

@@ -131,7 +131,30 @@ def _evaluate_shipment_core(
         reasons.append("CV_MINOR_SCUFF_VERIFY")
         human_reasons.append(f"Surface scuff flagged ({latest_cv.cv_integrity_score}/100) on fragile/heavy parcel — verify before OFD")
 
-    # STAGE 2: Customer availability, B2B/B2C/B2BC/B2BR/B2BRC segment & heavy-shipment policy
+    # STAGE 2: Customer confirmation schedule, B2B/B2C segment & heavy-shipment policy
+    elif (
+        s.lifecycle_state == "CUSTOMER_RESCHEDULED"
+        and s.hold_until
+        and s.hold_until > today
+        and hub_age < settings.max_hold_days
+        and today < s.sla_deadline
+    ):
+        hold_until = min(s.hold_until, max_hold_date, s.sla_deadline)
+        action = "HOLD_EARLY" if days_early > 0 else "MAINTAIN_HOLD"
+        reasons.append("CUSTOMER_RESCHEDULED_DATE")
+        human_reasons.append(f"Customer requested delivery on {hold_until.isoformat()}")
+    elif (
+        contact is not None
+        and contact.response == "rescheduled"
+        and contact.requested_date is not None
+        and (contact.requested_date > max_hold_date or contact.requested_date > s.sla_deadline)
+        and s.lifecycle_state != "CUSTOMER_CONFIRMED"
+    ):
+        action = "CONFIRM_CUSTOMER"
+        reasons.append("RESCHEDULE_EXCEEDS_SLA_OR_MAX_HOLD")
+        human_reasons.append(
+            f"Requested date {contact.requested_date.isoformat()} exceeds SLA/max hold ceiling — supervisor resolution required"
+        )
     elif not avail["receives_today"]:
         next_rec = next_receiving_date(c, today, settings.max_hold_days)
         reasons.append("NON_RECEIVING_WEEKDAY")
@@ -151,19 +174,31 @@ def _evaluate_shipment_core(
         human_reasons.extend(avail["notes"])
     elif days_early > 0:
         reasons.append(f"EARLY_ARRIVAL_{days_early}D")
-        if c.accepts_early_delivery == "yes" and (not use_ml or (prob is not None and prob >= 0.70)) and rto_tier != "high":
-            action = "DISPATCH_TODAY"
-            reasons.append("EARLY_DELIVERY_ACCEPTED")
-            human_reasons.append(f"Arrived {days_early}d early and customer accepts early delivery")
-        elif c.accepts_early_delivery == "no":
+        early_confirmed = (
+            s.lifecycle_state == "CUSTOMER_CONFIRMED"
+            and (s.confirmed_delivery_date is None or s.confirmed_delivery_date <= today)
+        )
+        early_declined = (
+            (contact is not None and contact.response == "declined_early")
+            or c.accepts_early_delivery == "no"
+        )
+        if early_declined:
             reasons.append("CUSTOMER_DECLINES_EARLY")
-            human_reasons.append(f"Arrived {days_early}d early; {avail['customer_segment']} customer declines early drops")
+            human_reasons.append(f"Arrived {days_early}d early; customer declined early drops")
             if s.promised_date <= max_hold_date and s.promised_date <= s.sla_deadline:
                 action = "HOLD_EARLY"
                 hold_until = s.promised_date
             else:
                 action = "CONFIRM_CUSTOMER"
                 reasons.append("MAX_HOLD_CONSTRAINED")
+        elif early_confirmed:
+            action = "DISPATCH_TODAY"
+            reasons.append("EARLY_DELIVERY_CUSTOMER_CONFIRMED")
+            human_reasons.append(f"Arrived {days_early}d early and customer explicitly confirmed early delivery")
+        elif c.accepts_early_delivery == "yes" and (not use_ml or (prob is not None and prob >= 0.70)) and rto_tier != "high":
+            action = "DISPATCH_TODAY"
+            reasons.append("EARLY_DELIVERY_ACCEPTED")
+            human_reasons.append(f"Arrived {days_early}d early and customer accepts early delivery")
         else:
             action = "CONFIRM_CUSTOMER"
             hold_until = min(s.promised_date, max_hold_date)
@@ -366,6 +401,41 @@ def evaluate_shipment_pipeline(db: Session, shipment_id: str, *, mode: str = "hy
         "lifecycle_state": s.lifecycle_state,
         **result,
     }
+
+
+def refresh_shipment_recommendation(
+    db: Session,
+    shipment: Shipment,
+    *,
+    mode: str = "hybrid",
+) -> dict:
+    """Re-run the SmartLM decision engine for one shipment and replace any stale pending recommendation."""
+    eval_out = evaluate_shipment_pipeline(db, shipment.shipment_id, mode=mode)
+    db.query(Recommendation).filter(
+        Recommendation.shipment_id == shipment.shipment_id,
+        Recommendation.status == "pending",
+    ).delete(synchronize_session=False)
+    rec = Recommendation(
+        recommendation_id=f"REC-{uuid4().hex[:10].upper()}",
+        shipment_id=shipment.shipment_id,
+        created_at=get_now(),
+        readiness_score=eval_out["readiness_score"],
+        urgency=eval_out["urgency"],
+        predicted_probability=eval_out["predicted_probability"],
+        rto_probability=eval_out["rto_probability"],
+        rto_risk_tier=eval_out["rto_risk_tier"],
+        action=eval_out["action"],
+        reason_codes=eval_out["reason_codes"],
+        decision_summary=eval_out["decision_summary"],
+        evidence=eval_out["evidence"],
+        hold_until=eval_out["hold_until"],
+        aging_category=eval_out["aging_category"],
+        scorer_type=eval_out["scorer_type"],
+        status="pending",
+    )
+    db.add(rec)
+    db.flush()
+    return eval_out
 
 
 def evaluate_active_shipments_snapshot(

@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Boxes, Brain, Check, Lock, MessageSquare, Plus, Printer, ShieldAlert, Sparkles, Split, Trash2, Unlock } from 'lucide-react'
+import { Boxes, Brain, Check, Link2, Lock, MessageSquare, Plus, Printer, ShieldAlert, Sparkles, Split, Trash2, Unlock } from 'lucide-react'
 import {
   addShipmentPiece,
   applyRecommendation,
@@ -14,6 +14,7 @@ import {
   getShipmentLabelPdfPath,
   getShipmentShap,
   hardHoldShipment,
+  issueConfirmationLink,
   releaseHoldShipment,
   removeShipmentPiece,
   simulateContact,
@@ -22,6 +23,7 @@ import {
   updateCustomerSchedule,
   updateExpectedBoxes,
 } from '../api'
+import type { ConfirmationLinkOut } from '../types'
 import { useAuth } from '../components/AuthContext'
 import { stateBadgeClass } from '../components/ShipmentInspector'
 import { useToast } from '../components/ToastContext'
@@ -40,6 +42,7 @@ export default function ShipmentDetailPage() {
   const [releaseReason, setReleaseReason] = useState('')
   const [releaseState, setReleaseState] = useState('AT_HUB')
   const [splitReason, setSplitReason] = useState('')
+  const [issuedLink, setIssuedLink] = useState<ConfirmationLinkOut | null>(null)
 
   const q = useQuery({ queryKey: ['shipment', id], queryFn: () => getShipment(id) })
   const auditQ = useQuery({
@@ -107,6 +110,26 @@ export default function ShipmentDetailPage() {
     },
     onError: (err: Error) =>
       pushToast({ tone: 'error', title: 'Outreach simulation failed', detail: err.message }),
+  })
+
+  const issueLinkMut = useMutation({
+    mutationFn: () =>
+      issueConfirmationLink({
+        shipment_id: id,
+        channel: 'whatsapp',
+        base_url: window.location.origin,
+      }),
+    onSuccess: (linkRes) => {
+      setIssuedLink(linkRes)
+      refreshAll()
+      pushToast({
+        tone: 'success',
+        title: 'Signed confirmation link generated',
+        detail: `Expires ${linkRes.expires_at.replace('T', ' ').slice(0, 16)} UTC`,
+      })
+    },
+    onError: (err: Error) =>
+      pushToast({ tone: 'error', title: 'Could not issue confirmation link', detail: err.message }),
   })
 
   const addPieceMut = useMutation({
@@ -703,6 +726,30 @@ export default function ShipmentDetailPage() {
                       <MessageSquare size={12} /> Simulate {ch.toUpperCase()}
                     </button>
                   ))}
+                  <button
+                    type="button"
+                    className="btn xs primary"
+                    onClick={() => issueLinkMut.mutate()}
+                    disabled={!canSupervise || issueLinkMut.isPending}
+                  >
+                    <Link2 size={12} /> {issueLinkMut.isPending ? 'Issuing…' : 'Issue Signed Link'}
+                  </button>
+                </div>
+              )}
+              {issuedLink && (
+                <div className="audit-mini-item mt-sm">
+                  <b>Signed link ready ({issuedLink.token_id})</b>
+                  <small className="mono">{issuedLink.confirmation_url}</small>
+                  <div className="pills mt-sm">
+                    <Link
+                      to={`/confirm/${issuedLink.confirmation_token}`}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="btn xs"
+                    >
+                      Open Customer Prompt
+                    </Link>
+                  </div>
                 </div>
               )}
               {(contactQ.data ?? []).length === 0 ? (

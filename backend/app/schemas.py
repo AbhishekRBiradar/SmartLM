@@ -485,6 +485,84 @@ class TokenOut(BaseModel):
     user: UserOut
 
 
+class CreateConfirmationLinkRequest(BaseModel):
+    shipment_id: str
+    channel: str = "whatsapp"
+    ttl_hours: int | None = Field(default=None, ge=1, le=720)
+    proposed_early_date: date | None = None
+    base_url: str | None = Field(default=None, max_length=240)
+    revoke_previous: bool = False
+
+
+class ConfirmationLinkOut(BaseModel):
+    token_id: str
+    shipment_id: str
+    master_awb: str
+    channel: str
+    proposed_early_date: date | None = None
+    allowed_preferences: list[str]
+    expires_at: datetime
+    confirmation_token: str
+    confirmation_url: str
+
+
+class ConfirmationPromptOut(BaseModel):
+    token_id: str
+    master_awb: str
+    customer_first_name: str
+    channel: str
+    hub_arrival_date: date
+    promised_date: date
+    days_early: int
+    is_early_arrival: bool
+    is_heavy: bool
+    payment_mode: str
+    cod_amount: int
+    lifecycle_state: str
+    proposed_early_date: date | None = None
+    max_reschedule_date: date
+    sla_deadline: date
+    allowed_preferences: list[str]
+    expires_at: datetime
+    status: str
+
+
+class SubmitConfirmationRequest(BaseModel):
+    preference: str = Field(min_length=3, max_length=32)
+    requested_date: date | None = None
+    note: str | None = Field(default=None, max_length=240)
+
+
+class CustomerConfirmationResultOut(BaseModel):
+    status: str
+    shipment_id: str
+    master_awb: str
+    contact_id: str
+    channel: str
+    preference: str
+    recorded_response: str
+    requested_date: date | None = None
+    shipment_state: str
+    decision_engine_action: str
+    hard_gate_active: bool
+    message: str
+
+
+class CustomerWebhookPayload(BaseModel):
+    master_awb: str | None = Field(default=None, max_length=40)
+    shipment_id: str | None = Field(default=None, max_length=36)
+    channel: str = Field(default="webhook", max_length=16)
+    preference: str = Field(min_length=3, max_length=32)
+    requested_date: date | None = None
+    note: str | None = Field(default=None, max_length=240)
+    external_event_id: str | None = Field(default=None, max_length=120)
+
+
+class WebhookCustomerResponseOut(CustomerConfirmationResultOut):
+    delivery_id: str
+    replay_protected: bool = True
+
+
 class CreateUserRequest(BaseModel):
     username: str = Field(min_length=3, max_length=80)
     full_name: str = Field(min_length=2, max_length=120)

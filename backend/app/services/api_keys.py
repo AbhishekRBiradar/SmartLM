@@ -23,6 +23,7 @@ VALID_API_SCOPES: frozenset[str] = frozenset(
         "outcomes:write",
         "dock:scan",
         "shipments:read",
+        "confirmations:write",
     }
 )
 

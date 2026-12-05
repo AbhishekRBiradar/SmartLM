@@ -28,6 +28,7 @@ import ShipmentDetailPage from './pages/ShipmentDetailPage'
 import DispatchValidationPage from './pages/DispatchValidationPage'
 import AuditLogPage from './pages/AuditLogPage'
 import AnalyticsPage from './pages/AnalyticsPage'
+import CustomerConfirmPage from './pages/CustomerConfirmPage'
 import OutcomeScorecardPage from './pages/OutcomeScorecardPage'
 
 function Shell({ children }: { children: React.ReactNode }) {
@@ -237,13 +238,27 @@ function AuthGate() {
   )
 }
 
+function RootRouter() {
+  const location = useLocation()
+  if (location.pathname.startsWith('/confirm/')) {
+    return (
+      <Routes>
+        <Route path="/confirm/:token" element={<CustomerConfirmPage />} />
+      </Routes>
+    )
+  }
+  return (
+    <AuthProvider>
+      <AuthGate />
+    </AuthProvider>
+  )
+}
+
 export default function App() {
   return (
     <ThemeProvider>
       <ToastProvider>
-        <AuthProvider>
-          <AuthGate />
-        </AuthProvider>
+        <RootRouter />
       </ToastProvider>
     </ThemeProvider>
   )

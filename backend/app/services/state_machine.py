@@ -39,6 +39,7 @@ ALLOWED_TRANSITIONS: dict[str, set[str]] = {
         "DISPATCH_BLOCKED",
     },
     "CUSTOMER_CONFIRMED": {
+        "AWAITING_CONFIRMATION",
         "CUSTOMER_RESCHEDULED",
         "HELD",
         "READY_FOR_DISPATCH",
@@ -46,6 +47,7 @@ ALLOWED_TRANSITIONS: dict[str, set[str]] = {
     },
     "CUSTOMER_RESCHEDULED": {
         "AT_HUB",
+        "AWAITING_CONFIRMATION",
         "CUSTOMER_CONFIRMED",
         "HELD",
         "READY_FOR_DISPATCH",

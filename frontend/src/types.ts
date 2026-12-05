@@ -715,3 +715,51 @@ export type ExternalOutcomesResponse = {
   not_found_awbs: string[]
   updated_awbs: string[]
 }
+
+export type ConfirmationLinkOut = {
+  token_id: string
+  shipment_id: string
+  master_awb: string
+  channel: string
+  proposed_early_date: string | null
+  allowed_preferences: string[]
+  expires_at: string
+  confirmation_token: string
+  confirmation_url: string
+}
+
+export type ConfirmationPrompt = {
+  token_id: string
+  master_awb: string
+  customer_first_name: string
+  channel: string
+  hub_arrival_date: string
+  promised_date: string
+  days_early: number
+  is_early_arrival: boolean
+  is_heavy: boolean
+  payment_mode: string
+  cod_amount: number
+  lifecycle_state: string
+  proposed_early_date: string | null
+  max_reschedule_date: string
+  sla_deadline: string
+  allowed_preferences: string[]
+  expires_at: string
+  status: string
+}
+
+export type CustomerConfirmationResult = {
+  status: string
+  shipment_id: string
+  master_awb: string
+  contact_id: string
+  channel: string
+  preference: string
+  recorded_response: string
+  requested_date: string | null
+  shipment_state: string
+  decision_engine_action: string
+  hard_gate_active: boolean
+  message: string
+}

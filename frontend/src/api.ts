@@ -9,6 +9,9 @@ import type {
   BatchSummary,
   BoxScan,
   CVInspection,
+  ConfirmationLinkOut,
+  ConfirmationPrompt,
+  CustomerConfirmationResult,
   CustomerContact,
   CustomerOption,
   DelhiveryImportResult,
@@ -547,4 +550,35 @@ export const getValidationReport = (
 ) =>
   request<ValidationReport>(
     `/evaluation/validation-report?mode=${encodeURIComponent(mode)}&source=${encodeURIComponent(source)}`
+  )
+
+export const issueConfirmationLink = (payload: {
+  shipment_id: string
+  channel?: string
+  ttl_hours?: number
+  base_url?: string
+}) =>
+  request<ConfirmationLinkOut>('/contacts/confirm-links', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+
+export const getConfirmationPrompt = (token: string) =>
+  request<ConfirmationPrompt>(
+    `/contacts/confirm/${encodeURIComponent(token)}`,
+    undefined,
+    true
+  )
+
+export const submitConfirmationChoice = (
+  token: string,
+  payload: { preference: string; requested_date?: string | null; note?: string }
+) =>
+  request<CustomerConfirmationResult>(
+    `/contacts/confirm/${encodeURIComponent(token)}`,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    },
+    true
   )
