@@ -5,7 +5,7 @@ from sqlalchemy.orm import Session, joinedload
 from app.clock import get_today
 from app.database import get_db
 from app.models import Customer, Shipment, ShipmentPiece, User
-from app.services.auth import get_current_user, require_roles
+from app.services.auth import AuthPrincipal, get_current_user, require_principal, require_roles
 from app.services.pdf_export import generate_shipment_label_pdf
 from app.schemas import (
     AddPieceRequest,
@@ -133,7 +133,12 @@ def list_shipments(
     aging_min: int | None = Query(default=None, ge=0),
     limit: int = Query(default=100, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
-    _: User = Depends(get_current_user),
+    _: AuthPrincipal = Depends(
+        require_principal(
+            allowed_roles=("scanner", "supervisor", "admin"),
+            allowed_scopes=("shipments:read",),
+        )
+    ),
     db: Session = Depends(get_db),
 ):
     q = db.query(Shipment).options(joinedload(Shipment.customer))
@@ -231,7 +236,12 @@ def _build_shipment_detail(db: Session, shipment_id: str) -> dict:
 @router.get("/shipments/{shipment_id}", response_model=ShipmentDetail)
 def get_shipment(
     shipment_id: str,
-    _: User = Depends(get_current_user),
+    _: AuthPrincipal = Depends(
+        require_principal(
+            allowed_roles=("scanner", "supervisor", "admin"),
+            allowed_scopes=("shipments:read",),
+        )
+    ),
     db: Session = Depends(get_db),
 ):
     return _build_shipment_detail(db, shipment_id)
@@ -240,7 +250,12 @@ def get_shipment(
 @router.get("/shipments/{shipment_id}/label.pdf")
 def export_shipment_label_pdf(
     shipment_id: str,
-    _: User = Depends(get_current_user),
+    _: AuthPrincipal = Depends(
+        require_principal(
+            allowed_roles=("scanner", "supervisor", "admin"),
+            allowed_scopes=("shipments:read",),
+        )
+    ),
     db: Session = Depends(get_db),
 ):
     pdf_bytes, filename = generate_shipment_label_pdf(db, shipment_id)
@@ -254,7 +269,12 @@ def export_shipment_label_pdf(
 @router.get("/shipments/{shipment_id}/pieces", response_model=list[PieceOut])
 def list_shipment_pieces(
     shipment_id: str,
-    _: User = Depends(get_current_user),
+    _: AuthPrincipal = Depends(
+        require_principal(
+            allowed_roles=("scanner", "supervisor", "admin"),
+            allowed_scopes=("shipments:read",),
+        )
+    ),
     db: Session = Depends(get_db),
 ):
     _load_shipment_or_404(db, shipment_id)

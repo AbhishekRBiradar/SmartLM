@@ -14,7 +14,7 @@ from app.schemas import (
     ScanBarcodeRequest,
     UpdateBatchManifestRequest,
 )
-from app.services.auth import get_current_user, require_roles
+from app.services.auth import AuthPrincipal, require_principal, require_roles
 from app.services.dispatch import (
     assign_shipments_to_batch,
     close_batch,
@@ -111,7 +111,12 @@ def _serialize_detail(report: dict) -> dict:
 
 @router.get("", response_model=list[BatchSummaryOut])
 def list_batches(
-    _: User = Depends(get_current_user),
+    _: AuthPrincipal = Depends(
+        require_principal(
+            allowed_roles=("scanner", "supervisor", "admin"),
+            allowed_scopes=("shipments:read",),
+        )
+    ),
     db: Session = Depends(get_db),
 ):
     batches = (
@@ -144,7 +149,12 @@ def create_dispatch_batch(
 @router.get("/{batch_id}", response_model=BatchDetailOut)
 def get_batch_detail(
     batch_id: str,
-    _: User = Depends(get_current_user),
+    _: AuthPrincipal = Depends(
+        require_principal(
+            allowed_roles=("scanner", "supervisor", "admin"),
+            allowed_scopes=("shipments:read",),
+        )
+    ),
     db: Session = Depends(get_db),
 ):
     batch = _load_batch_or_404(db, batch_id)
@@ -198,11 +208,16 @@ def unassign_batch_shipment(
 def scan_batch_barcode(
     batch_id: str,
     payload: ScanBarcodeRequest,
-    current_user: User = Depends(require_roles("scanner", "supervisor", "admin")),
+    principal: AuthPrincipal = Depends(
+        require_principal(
+            allowed_roles=("scanner", "supervisor", "admin"),
+            allowed_scopes=("dock:scan",),
+        )
+    ),
     db: Session = Depends(get_db),
 ):
     batch = _load_batch_or_404(db, batch_id)
-    return scan_barcode_in_batch(db, batch, barcode=payload.barcode, actor=current_user.username)
+    return scan_barcode_in_batch(db, batch, barcode=payload.barcode, actor=principal.actor_label)
 
 
 @router.post("/{batch_id}/scans/{scan_id}/resolve", response_model=BoxScanOut)
@@ -250,7 +265,12 @@ def close_dispatch_batch(
 @router.get("/{batch_id}/manifest.pdf")
 def export_batch_manifest_pdf(
     batch_id: str,
-    _: User = Depends(get_current_user),
+    _: AuthPrincipal = Depends(
+        require_principal(
+            allowed_roles=("scanner", "supervisor", "admin"),
+            allowed_scopes=("shipments:read",),
+        )
+    ),
     db: Session = Depends(get_db),
 ):
     pdf_bytes, filename = generate_batch_manifest_pdf(db, batch_id)
@@ -264,7 +284,12 @@ def export_batch_manifest_pdf(
 @router.get("/{batch_id}/labels.pdf")
 def export_batch_labels_pdf(
     batch_id: str,
-    _: User = Depends(get_current_user),
+    _: AuthPrincipal = Depends(
+        require_principal(
+            allowed_roles=("scanner", "supervisor", "admin"),
+            allowed_scopes=("shipments:read",),
+        )
+    ),
     db: Session = Depends(get_db),
 ):
     pdf_bytes, filename = generate_batch_labels_pdf(db, batch_id)

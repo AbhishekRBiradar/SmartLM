@@ -4,7 +4,7 @@ from app.clock import get_today
 from app.config import settings
 from app.database import get_db
 from app.models import Recommendation, Shipment, User
-from app.services.auth import get_current_user, require_roles
+from app.services.auth import AuthPrincipal, get_current_user, require_principal, require_roles
 from app.schemas import (
     AgingQueueOut,
     AnalyticsOverviewOut,
@@ -63,7 +63,12 @@ def get_recommendations(
     shipment_id: str | None = None,
     auto_generate: bool = Query(default=False),
     limit: int = Query(default=200, ge=1, le=500),
-    _: User = Depends(get_current_user),
+    _: AuthPrincipal = Depends(
+        require_principal(
+            allowed_roles=("scanner", "supervisor", "admin"),
+            allowed_scopes=("shipments:read",),
+        )
+    ),
     db: Session = Depends(get_db),
 ):
     rows = list_recommendations(
@@ -96,7 +101,12 @@ def generate_recommendations(
 def get_shipment_decision_flow(
     shipment_id: str,
     mode: str = Query(default="hybrid"),
-    _: User = Depends(get_current_user),
+    _: AuthPrincipal = Depends(
+        require_principal(
+            allowed_roles=("scanner", "supervisor", "admin"),
+            allowed_scopes=("shipments:read", "evaluate:read"),
+        )
+    ),
     db: Session = Depends(get_db),
 ):
     return evaluate_shipment_pipeline(db, shipment_id, mode=mode)
@@ -313,7 +323,12 @@ def get_aging_queue(
     aging_tier: str | None = None,
     sla_pressure: str | None = None,
     limit: int = Query(default=200, ge=1, le=500),
-    _: User = Depends(get_current_user),
+    _: AuthPrincipal = Depends(
+        require_principal(
+            allowed_roles=("scanner", "supervisor", "admin"),
+            allowed_scopes=("shipments:read",),
+        )
+    ),
     db: Session = Depends(get_db),
 ):
     return get_aging_priority_queue(
@@ -327,7 +342,12 @@ def get_aging_queue(
 @router.get("/analytics/shap/{shipment_id}", response_model=ShapExplanationOut)
 def get_shipment_shap_explanation(
     shipment_id: str,
-    _: User = Depends(get_current_user),
+    _: AuthPrincipal = Depends(
+        require_principal(
+            allowed_roles=("scanner", "supervisor", "admin"),
+            allowed_scopes=("shipments:read", "evaluate:read"),
+        )
+    ),
     db: Session = Depends(get_db),
 ):
     s = (
@@ -345,7 +365,12 @@ def get_shipment_shap_explanation(
 @router.get("/analytics/rto/{shipment_id}")
 def get_shipment_rto_explanation(
     shipment_id: str,
-    _: User = Depends(get_current_user),
+    _: AuthPrincipal = Depends(
+        require_principal(
+            allowed_roles=("scanner", "supervisor", "admin"),
+            allowed_scopes=("shipments:read", "evaluate:read"),
+        )
+    ),
     db: Session = Depends(get_db),
 ):
     s = (
@@ -377,7 +402,12 @@ def get_advanced_intelligence(
 def get_cv_inspections(
     shipment_id: str | None = None,
     limit: int = Query(default=50, ge=1, le=200),
-    _: User = Depends(get_current_user),
+    _: AuthPrincipal = Depends(
+        require_principal(
+            allowed_roles=("scanner", "supervisor", "admin"),
+            allowed_scopes=("shipments:read",),
+        )
+    ),
     db: Session = Depends(get_db),
 ):
     return list_cv_inspections(db, shipment_id=shipment_id, limit=limit)
@@ -386,7 +416,12 @@ def get_cv_inspections(
 @router.post("/advanced/cv/inspect", response_model=CVInspectionOut, status_code=201)
 def run_cv_inspection(
     payload: CVInspectRequest,
-    current_user: User = Depends(require_roles("scanner", "supervisor", "admin")),
+    principal: AuthPrincipal = Depends(
+        require_principal(
+            allowed_roles=("scanner", "supervisor", "admin"),
+            allowed_scopes=("dock:scan",),
+        )
+    ),
     db: Session = Depends(get_db),
 ):
     return inspect_box_cv(
@@ -398,7 +433,7 @@ def run_cv_inspection(
         damage_flags=payload.damage_flags,
         simulated_condition=payload.simulated_condition,
         auto_hold_if_damaged=payload.auto_hold_if_damaged,
-        actor=current_user.username,
+        actor=principal.actor_label,
     )
 
 

@@ -492,6 +492,45 @@ class CreateUserRequest(BaseModel):
     password: str = Field(min_length=6, max_length=128)
 
 
+class CreateApiKeyRequest(BaseModel):
+    name: str = Field(min_length=2, max_length=120)
+    scopes: list[str] = Field(min_length=1, max_length=20)
+    expires_in_days: int | None = Field(default=90, ge=1, le=3650)
+    expires_at: datetime | None = None
+
+
+class RevokeApiKeyRequest(BaseModel):
+    reason: str | None = Field(default=None, max_length=300)
+
+
+class RotateApiKeyRequest(BaseModel):
+    expires_in_days: int | None = Field(default=90, ge=1, le=3650)
+    grace_hours: int = Field(default=0, ge=0, le=168)
+
+
+class ServiceApiKeyOut(BaseModel):
+    key_id: str
+    name: str
+    key_prefix: str
+    scopes: list[str]
+    is_active: bool
+    created_by: str
+    created_at: datetime
+    expires_at: datetime | None = None
+    revoked_at: datetime | None = None
+    revoked_by: str | None = None
+    revoke_reason: str | None = None
+    rotated_from_key_id: str | None = None
+    last_used_at: datetime | None = None
+    last_used_endpoint: str | None = None
+    model_config = ConfigDict(from_attributes=True)
+
+
+class ServiceApiKeySecretOut(ServiceApiKeyOut):
+    api_key: str
+    warning: str = "Store this API key securely now; raw keys are never stored or retrievable later."
+
+
 class ScorecardComparisonRowOut(BaseModel):
     metric: str
     baseline: str
