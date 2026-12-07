@@ -9,6 +9,7 @@ from app.schemas import (
     AgingQueueOut,
     AnalyticsOverviewOut,
     ApplyRecommendationRequest,
+    AutoConfirmLinksRequest,
     CVInspectionOut,
     CVInspectRequest,
     ConfirmationLinkOut,
@@ -33,6 +34,7 @@ from app.services.advanced_intel import (
 )
 from app.services.aging import get_aging_priority_queue
 from app.services.confirmations import (
+    auto_issue_confirmation_links,
     create_confirmation_link,
     get_confirmation_prompt,
     submit_confirmation_link,
@@ -265,7 +267,35 @@ def submit_customer_confirmation(
         token,
         preference=payload.preference,
         requested_date=payload.requested_date,
+        requested_address=payload.requested_address,
+        requested_pincode=payload.requested_pincode,
         note=payload.note,
+    )
+
+
+@router.post("/contacts/auto-trigger-links")
+def trigger_batch_confirmation_links(
+    payload: AutoConfirmLinksRequest,
+    response: Response,
+    principal: AuthPrincipal = Depends(
+        require_principal(
+            allowed_roles=("supervisor", "admin"),
+            allowed_scopes=("confirmations:write", "evaluate:write"),
+        )
+    ),
+    db: Session = Depends(get_db),
+):
+    response.headers["Cache-Control"] = "no-store"
+    return auto_issue_confirmation_links(
+        db,
+        channel=payload.channel,
+        ttl_hours=payload.ttl_hours,
+        limit=payload.limit,
+        include_heavy=payload.include_heavy,
+        include_high_rto=payload.include_high_rto,
+        include_early=payload.include_early,
+        base_url=payload.base_url,
+        actor=principal.actor_label,
     )
 
 

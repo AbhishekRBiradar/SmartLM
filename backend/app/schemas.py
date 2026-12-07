@@ -41,6 +41,7 @@ class PieceOut(BaseModel):
     child_awb: str
     piece_number: int
     scan_status: str
+    current_warehouse: str | None = None
     model_config = ConfigDict(from_attributes=True)
 
 
@@ -90,6 +91,11 @@ class ShipmentListItem(BaseModel):
     dimensions_cm: str = "32.0 × 24.0 × 14.0 cm"
     package_contents: str = ""
     attempt_count: int = 0
+    carrier_code: str = "generic"
+    current_hub_id: str = "HUB-BLR-01"
+    requested_address: str | None = None
+    requested_pincode: str | None = None
+    address_change_status: str = "none"
 
 
 class ShipmentDetail(ShipmentListItem):
@@ -134,11 +140,14 @@ class CreateShipmentRequest(BaseModel):
     shipment_size: str = "small"
     weight_kg: float = Field(default=1.0, gt=0)
     expected_box_count: int = Field(default=1, ge=1, le=50)
+    carrier_code: str = "generic"
+    current_hub_id: str | None = None
     actor: str | None = None
 
 
 class AddPieceRequest(BaseModel):
     child_awb: str | None = None
+    current_warehouse: str | None = None
     actor: str | None = None
 
 
@@ -178,6 +187,9 @@ class CreateBatchRequest(BaseModel):
     cut_off_time: str = "09:00"
     default_rider_id: str | None = None
     bag_seal_no: str | None = None
+    vehicle_type: str = "delivery_van"
+    max_weight_kg: float | None = Field(default=None, gt=0)
+    max_volume_units: int | None = Field(default=None, ge=1)
     actor: str | None = None
 
 
@@ -274,6 +286,20 @@ class BatchSummaryOut(BaseModel):
     ready_count: int
     blocked_count: int
     can_close: bool
+    vehicle_type: str = "delivery_van"
+    max_weight_kg: float = 500.0
+    max_volume_units: int = 45
+    loaded_weight_kg: float = 0.0
+    loaded_volume_units: int = 0
+    weight_utilization_pct: float = 0.0
+    volume_utilization_pct: float = 0.0
+    vehicle_overloaded: bool = False
+    heavy_shipment_count: int = 0
+    unconfirmed_heavy_count: int = 0
+    unconfirmed_heavy_volume_pct: float = 0.0
+    displaced_standard_parcel_estimate: int = 0
+    address_change_count: int = 0
+    cross_hub_alert_count: int = 0
 
 
 class BatchDetailOut(BatchSummaryOut):
@@ -282,6 +308,10 @@ class BatchDetailOut(BatchSummaryOut):
     blocking_issues: list[str]
     missing_shipments: list[MissingShipmentOut]
     held_shipments: list[HeldShipmentOut]
+    unconfirmed_heavy_shipments: list[dict] = Field(default_factory=list)
+    address_change_shipments: list[dict] = Field(default_factory=list)
+    cross_hub_order_alerts: list[dict] = Field(default_factory=list)
+    handling_advisories: list[str] = Field(default_factory=list)
     shipments: list[BatchShipmentItemOut]
     scans: list[BoxScanOut]
 
@@ -306,10 +336,12 @@ class DelhiveryCsvImportRequest(BaseModel):
     filename: str = "delhivery.csv"
     actor: str | None = Field(default=None, max_length=120)
     auto_assign_batches: bool = True
+    carrier: str = Field(default="auto", max_length=32)
 
 
 class DelhiveryCsvImportResult(BaseModel):
     filename: str
+    detected_carrier: str = "generic"
     rows_processed: int
     created_shipments: int
     updated_shipments: int
@@ -460,6 +492,9 @@ class ShipmentManifestAssign(BaseModel):
 class UpdateBatchManifestRequest(BaseModel):
     default_rider_id: str | None = Field(default=None, max_length=36)
     bag_seal_no: str | None = Field(default=None, max_length=64)
+    vehicle_type: str | None = Field(default=None, max_length=32)
+    max_weight_kg: float | None = Field(default=None, gt=0)
+    max_volume_units: int | None = Field(default=None, ge=1)
     shipment_updates: list[ShipmentManifestAssign] = Field(default_factory=list)
 
 
@@ -530,6 +565,8 @@ class ConfirmationPromptOut(BaseModel):
 class SubmitConfirmationRequest(BaseModel):
     preference: str = Field(min_length=3, max_length=32)
     requested_date: date | None = None
+    requested_address: str | None = Field(default=None, max_length=300)
+    requested_pincode: str | None = Field(default=None, max_length=12)
     note: str | None = Field(default=None, max_length=240)
 
 
@@ -542,10 +579,31 @@ class CustomerConfirmationResultOut(BaseModel):
     preference: str
     recorded_response: str
     requested_date: date | None = None
+    requested_address: str | None = None
+    requested_pincode: str | None = None
+    address_change_status: str = "none"
     shipment_state: str
     decision_engine_action: str
     hard_gate_active: bool
     message: str
+
+
+class ResolveAddressChangeRequest(BaseModel):
+    action: Literal["approve_reroute", "transfer_hub", "keep_original"] = "approve_reroute"
+    approved_address: str | None = Field(default=None, max_length=300)
+    approved_pincode: str | None = Field(default=None, max_length=12)
+    target_hub_id: str | None = Field(default=None, max_length=64)
+    reason: str = Field(min_length=2, max_length=300)
+
+
+class AutoConfirmLinksRequest(BaseModel):
+    channel: str = "whatsapp"
+    ttl_hours: int | None = Field(default=None, ge=1, le=720)
+    limit: int = Field(default=25, ge=1, le=100)
+    include_heavy: bool = True
+    include_high_rto: bool = True
+    include_early: bool = True
+    base_url: str | None = Field(default=None, max_length=240)
 
 
 class CustomerWebhookPayload(BaseModel):
@@ -554,6 +612,8 @@ class CustomerWebhookPayload(BaseModel):
     channel: str = Field(default="webhook", max_length=16)
     preference: str = Field(min_length=3, max_length=32)
     requested_date: date | None = None
+    requested_address: str | None = Field(default=None, max_length=300)
+    requested_pincode: str | None = Field(default=None, max_length=12)
     note: str | None = Field(default=None, max_length=240)
     external_event_id: str | None = Field(default=None, max_length=120)
 
@@ -664,6 +724,7 @@ class SheetImportRequest(BaseModel):
     csv_text: str | None = None
     content_base64: str | None = None
     auto_assign_batches: bool = True
+    carrier: str = Field(default="auto", max_length=32)
 
 
 class ExternalAttemptIn(BaseModel):
@@ -676,6 +737,8 @@ class ExternalShipmentIn(BaseModel):
     shipment_id: str | None = Field(default=None, max_length=36)
     master_awb: str = Field(min_length=2, max_length=40)
     order_id: str | None = Field(default=None, max_length=40)
+    carrier_code: str = Field(default="generic", max_length=32)
+    current_hub_id: str = Field(default="HUB-BLR-01", max_length=64)
     customer_id: str | None = Field(default=None, max_length=36)
     customer_name: str = Field(default="External Consignee", max_length=120)
     customer_type: str = Field(default="B2C", max_length=16)
@@ -698,6 +761,9 @@ class ExternalShipmentIn(BaseModel):
     split_authorized: bool = False
     lifecycle_state: str = Field(default="AT_HUB", max_length=30)
     confirmed_delivery_date: date | None = None
+    requested_address: str | None = Field(default=None, max_length=300)
+    requested_pincode: str | None = Field(default=None, max_length=12)
+    address_change_status: str = Field(default="none", max_length=24)
     prior_attempts: list[ExternalAttemptIn] = Field(default_factory=list)
     cv_condition_grade: str | None = Field(default=None, max_length=24)
     cv_damage_probability: float | None = Field(default=None, ge=0.0, le=1.0)
@@ -708,6 +774,7 @@ class ExternalEvaluateRequest(BaseModel):
     mode: str = "hybrid"
     target_date: date | None = None
     persist: bool = False
+    carrier: str | None = Field(default=None, max_length=32)
     shipments: list[ExternalShipmentIn] = Field(min_length=1, max_length=100)
 
 

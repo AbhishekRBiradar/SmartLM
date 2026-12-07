@@ -64,6 +64,20 @@ def _serialize_summary(report: dict) -> dict:
         "ready_count": report["ready_count"],
         "blocked_count": report["blocked_count"],
         "can_close": report["can_close"],
+        "vehicle_type": report["vehicle_type"],
+        "max_weight_kg": report["max_weight_kg"],
+        "max_volume_units": report["max_volume_units"],
+        "loaded_weight_kg": report["loaded_weight_kg"],
+        "loaded_volume_units": report["loaded_volume_units"],
+        "weight_utilization_pct": report["weight_utilization_pct"],
+        "volume_utilization_pct": report["volume_utilization_pct"],
+        "vehicle_overloaded": report["vehicle_overloaded"],
+        "heavy_shipment_count": report["heavy_shipment_count"],
+        "unconfirmed_heavy_count": report["unconfirmed_heavy_count"],
+        "unconfirmed_heavy_volume_pct": report["unconfirmed_heavy_volume_pct"],
+        "displaced_standard_parcel_estimate": report["displaced_standard_parcel_estimate"],
+        "address_change_count": report["address_change_count"],
+        "cross_hub_alert_count": report["cross_hub_alert_count"],
     }
 
 
@@ -102,6 +116,10 @@ def _serialize_detail(report: dict) -> dict:
             "blocking_issues": report["blocking_issues"],
             "missing_shipments": report["missing_shipments"],
             "held_shipments": report["held_shipments"],
+            "unconfirmed_heavy_shipments": report["unconfirmed_heavy_shipments"],
+            "address_change_shipments": report["address_change_shipments"],
+            "cross_hub_order_alerts": report["cross_hub_order_alerts"],
+            "handling_advisories": report["handling_advisories"],
             "shipments": shipments_out,
             "scans": report["scans"],
         }
@@ -141,6 +159,9 @@ def create_dispatch_batch(
         cut_off_time=payload.cut_off_time,
         default_rider_id=payload.default_rider_id,
         bag_seal_no=payload.bag_seal_no,
+        vehicle_type=payload.vehicle_type,
+        max_weight_kg=payload.max_weight_kg,
+        max_volume_units=payload.max_volume_units,
         actor=current_user.username,
     )
     return _serialize_detail(evaluate_batch_validation(db, batch))
@@ -174,6 +195,9 @@ def patch_batch_manifest(
         batch,
         default_rider_id=payload.default_rider_id,
         bag_seal_no=payload.bag_seal_no,
+        vehicle_type=payload.vehicle_type,
+        max_weight_kg=payload.max_weight_kg,
+        max_volume_units=payload.max_volume_units,
         shipment_updates=[u.model_dump() for u in payload.shipment_updates],
         actor=current_user.username,
     )

@@ -17,6 +17,7 @@ import {
   issueConfirmationLink,
   releaseHoldShipment,
   removeShipmentPiece,
+  resolveAddressChange,
   simulateContact,
   splitDispatchShipment,
   transitionShipmentState,
@@ -43,6 +44,7 @@ export default function ShipmentDetailPage() {
   const [releaseState, setReleaseState] = useState('AT_HUB')
   const [splitReason, setSplitReason] = useState('')
   const [issuedLink, setIssuedLink] = useState<ConfirmationLinkOut | null>(null)
+  const [addrResolveNote, setAddrResolveNote] = useState('')
 
   const q = useQuery({ queryKey: ['shipment', id], queryFn: () => getShipment(id) })
   const auditQ = useQuery({
@@ -247,6 +249,25 @@ export default function ShipmentDetailPage() {
       pushToast({ tone: 'error', title: 'Schedule update failed', detail: err.message }),
   })
 
+  const resolveAddrMut = useMutation({
+    mutationFn: (action: 'approve_reroute' | 'transfer_hub' | 'keep_original') =>
+      resolveAddressChange(id, {
+        action,
+        reason: addrResolveNote.trim() || `Supervisor ${action.replaceAll('_', ' ')} decision`,
+      }),
+    onSuccess: (updated) => {
+      setAddrResolveNote('')
+      refreshAll()
+      pushToast({
+        tone: 'success',
+        title: `Address change resolved (${updated.address_change_status ?? 'none'})`,
+        detail: `Current PIN: ${updated.customer.pincode} · State: ${updated.lifecycle_state}`,
+      })
+    },
+    onError: (err: Error) =>
+      pushToast({ tone: 'error', title: 'Address resolution failed', detail: err.message }),
+  })
+
   const s = q.data
   const isTerminal = s
     ? ['DISPATCHED', 'SPLIT_DISPATCHED', 'DELIVERED'].includes(s.lifecycle_state)
@@ -311,8 +332,10 @@ export default function ShipmentDetailPage() {
 
           <div className="details">
             <div className="panel">
-              <small>SHIPMENT &amp; DELHIVERY OPS TELEMETRY</small>
+              <small>CARRIER &amp; MULTI-HUB TELEMETRY</small>
               {[
+                ['Carrier Partner', (s.carrier_code ?? 'generic').toUpperCase()],
+                ['Current Warehouse / Hub', s.current_hub_id ?? s.dispatch_center],
                 ['Order #', s.order_id],
                 ['Promised / Expected date', s.promised_date],
                 ['Incoming date', s.hub_arrival_date],
@@ -403,6 +426,54 @@ export default function ShipmentDetailPage() {
               )}
             </div>
           </div>
+
+          {(s.address_change_status === 'pending_reroute' ||
+            s.address_change_status === 'hub_transfer_required') && (
+            <div className="panel error">
+              <div className="inspector-card-head">
+                <small>ADDRESS A → B REROUTE ALERT ({s.address_change_status.toUpperCase()})</small>
+                <span className="bad">{s.pincode} → {s.requested_pincode ?? 'NEW PIN'}</span>
+              </div>
+              <p className="mt-sm">
+                Customer requested delivery at <b>{s.requested_address ?? 'Address B'}</b>
+                {s.requested_pincode ? ` (PIN ${s.requested_pincode})` : ''}. Resolve before FE departs.
+              </p>
+              {canSupervise && !isTerminal && (
+                <div className="inline-controls mt-sm">
+                  <input
+                    className="input-grow"
+                    value={addrResolveNote}
+                    onChange={(e) => setAddrResolveNote(e.target.value)}
+                    placeholder="Resolution note for audit trail…"
+                  />
+                  <button
+                    type="button"
+                    className="btn xs primary"
+                    disabled={resolveAddrMut.isPending}
+                    onClick={() => resolveAddrMut.mutate('approve_reroute')}
+                  >
+                    Approve Address B Reroute
+                  </button>
+                  <button
+                    type="button"
+                    className="btn xs"
+                    disabled={resolveAddrMut.isPending}
+                    onClick={() => resolveAddrMut.mutate('transfer_hub')}
+                  >
+                    Hold for Hub Transfer
+                  </button>
+                  <button
+                    type="button"
+                    className="btn xs"
+                    disabled={resolveAddrMut.isPending}
+                    onClick={() => resolveAddrMut.mutate('keep_original')}
+                  >
+                    Keep Address A
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
 
           {flowQ.data && (
             <div className="panel">
@@ -498,7 +569,10 @@ export default function ShipmentDetailPage() {
                   <Boxes size={16} />
                   <div>
                     <b>{p.child_awb}</b>
-                    <small>Piece #{p.piece_number}</small>
+                    <small>
+                      Piece #{p.piece_number}
+                      {p.current_warehouse ? ` · ${p.current_warehouse}` : ''}
+                    </small>
                   </div>
                   <span className={p.scan_status === 'scanned' ? 'good' : 'bad'}>
                     {p.scan_status}

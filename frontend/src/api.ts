@@ -260,6 +260,9 @@ export const updateBatchManifest = (
   payload: {
     default_rider_id?: string
     bag_seal_no?: string
+    vehicle_type?: string
+    max_weight_kg?: number
+    max_volume_units?: number
     shipment_updates?: { shipment_id: string; assigned_rider?: string; bag_seal_no?: string }[]
   }
 ) =>
@@ -572,7 +575,13 @@ export const getConfirmationPrompt = (token: string) =>
 
 export const submitConfirmationChoice = (
   token: string,
-  payload: { preference: string; requested_date?: string | null; note?: string }
+  payload: {
+    preference: string
+    requested_date?: string | null
+    requested_address?: string | null
+    requested_pincode?: string | null
+    note?: string
+  }
 ) =>
   request<CustomerConfirmationResult>(
     `/contacts/confirm/${encodeURIComponent(token)}`,
@@ -582,3 +591,24 @@ export const submitConfirmationChoice = (
     },
     true
   )
+
+export const resolveAddressChange = (
+  shipmentId: string,
+  payload: {
+    action: 'approve_reroute' | 'transfer_hub' | 'keep_original'
+    approved_address?: string
+    approved_pincode?: string
+    target_hub_id?: string
+    reason: string
+  }
+) =>
+  request<ShipmentDetail>(`/shipments/${encodeURIComponent(shipmentId)}/resolve-address`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+
+export const getSupportedCarriers = () =>
+  request<{
+    count: number
+    carriers: { code: string; name: string; key_headers: string[]; notes: string }[]
+  }>('/integrations/carriers')

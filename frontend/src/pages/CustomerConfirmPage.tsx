@@ -1,9 +1,11 @@
 import { useEffect, useState } from 'react'
 import { useParams } from 'react-router-dom'
-import { Calendar, CheckCircle2, Clock, Command, Moon, PackageCheck, ShieldCheck, Sun } from 'lucide-react'
+import { Calendar, CheckCircle2, Clock, Command, MapPin, Moon, PackageCheck, ShieldCheck, Sun } from 'lucide-react'
 import { getConfirmationPrompt, submitConfirmationChoice } from '../api'
 import { useTheme } from '../components/ThemeContext'
 import type { ConfirmationPrompt, CustomerConfirmationResult } from '../types'
+
+type CustomerChoice = 'accept_early' | 'keep_promised' | 'reschedule' | 'change_address'
 
 export default function CustomerConfirmPage() {
   const { token = '' } = useParams()
@@ -13,8 +15,10 @@ export default function CustomerConfirmPage() {
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState<string | null>(null)
 
-  const [choice, setChoice] = useState<'accept_early' | 'keep_promised' | 'reschedule'>('accept_early')
+  const [choice, setChoice] = useState<CustomerChoice>('accept_early')
   const [requestedDate, setRequestedDate] = useState('')
+  const [requestedAddress, setRequestedAddress] = useState('')
+  const [requestedPincode, setRequestedPincode] = useState('')
   const [submitting, setSubmitting] = useState(false)
   const [submitError, setSubmitError] = useState<string | null>(null)
   const [result, setResult] = useState<CustomerConfirmationResult | null>(null)
@@ -27,7 +31,7 @@ export default function CustomerConfirmPage() {
       .then((data) => {
         if (cancelled) return
         setPrompt(data)
-        setChoice(data.is_early_arrival ? 'accept_early' : 'accept_early')
+        setChoice('accept_early')
         setRequestedDate(data.promised_date)
       })
       .catch((err: unknown) => {
@@ -51,6 +55,8 @@ export default function CustomerConfirmPage() {
       const res = await submitConfirmationChoice(token, {
         preference: choice,
         requested_date: choice === 'reschedule' ? requestedDate : undefined,
+        requested_address: choice === 'change_address' ? requestedAddress : undefined,
+        requested_pincode: choice === 'change_address' && requestedPincode.trim() ? requestedPincode.trim() : undefined,
       })
       setResult(res)
     } catch (err: unknown) {
@@ -116,7 +122,7 @@ export default function CustomerConfirmPage() {
                   Hello {prompt.customer_first_name} —{' '}
                   {prompt.is_early_arrival
                     ? `your shipment reached the hub ${prompt.days_early} day(s) ahead of your promised date (${prompt.promised_date}).`
-                    : `please confirm your delivery readiness for ${prompt.promised_date}.`}
+                    : `please confirm your delivery readiness & address before our delivery executive departs.`}
                 </p>
               </div>
             </div>
@@ -151,7 +157,7 @@ export default function CustomerConfirmPage() {
                     <span>{prompt.is_early_arrival ? 'Accept early delivery' : 'Confirm today’s delivery'}</span>
                     {choice === 'accept_early' && <span className="mono-chip">SELECTED</span>}
                   </div>
-                  <small>Receive parcel earlier on {prompt.proposed_early_date ?? 'the next hub cycle'}.</small>
+                  <small>Receive parcel on {prompt.proposed_early_date ?? 'the next hub cycle'} at current address.</small>
                 </button>
 
                 <button
@@ -177,6 +183,18 @@ export default function CustomerConfirmPage() {
                   </div>
                   <small>Select a preferred delivery date up to {prompt.max_reschedule_date}.</small>
                 </button>
+
+                <button
+                  type="button"
+                  className={choice === 'change_address' ? 'auth-role-btn active' : 'auth-role-btn'}
+                  onClick={() => setChoice('change_address')}
+                >
+                  <div>
+                    <span>Deliver to another address (Address B)</span>
+                    {choice === 'change_address' && <span className="mono-chip">SELECTED</span>}
+                  </div>
+                  <small>Update destination address / PIN before rider dispatch to avoid missed route stops.</small>
+                </button>
               </div>
 
               {choice === 'reschedule' && (
@@ -193,6 +211,38 @@ export default function CustomerConfirmPage() {
                     />
                   </div>
                 </label>
+              )}
+
+              {choice === 'change_address' && (
+                <div className="stack">
+                  <label className="stack-label">
+                    <span>Alternate Delivery Address (Address B)</span>
+                    <div className="search auth-input">
+                      <MapPin size={14} />
+                      <input
+                        required
+                        minLength={5}
+                        value={requestedAddress}
+                        onChange={(e) => setRequestedAddress(e.target.value)}
+                        placeholder="Flat / street / office landmark…"
+                      />
+                    </div>
+                  </label>
+                  <label className="stack-label">
+                    <span>New Postal / PIN Code</span>
+                    <div className="search auth-input">
+                      <MapPin size={14} />
+                      <input
+                        required
+                        minLength={4}
+                        maxLength={12}
+                        value={requestedPincode}
+                        onChange={(e) => setRequestedPincode(e.target.value)}
+                        placeholder="e.g. 560037"
+                      />
+                    </div>
+                  </label>
+                </div>
               )}
 
               {submitError && <div className="error">{submitError}</div>}
@@ -228,6 +278,15 @@ export default function CustomerConfirmPage() {
               <p className="detailrow">
                 <span>Requested date</span>
                 <b>{result.requested_date}</b>
+              </p>
+            )}
+            {result.requested_address && (
+              <p className="detailrow">
+                <span>Requested Address B</span>
+                <b>
+                  {result.requested_address}
+                  {result.requested_pincode ? ` (${result.requested_pincode})` : ''}
+                </b>
               </p>
             )}
             <p className="detailrow">

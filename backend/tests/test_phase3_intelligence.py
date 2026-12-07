@@ -258,7 +258,7 @@ def test_ml_training_decision_engine_and_apply_flow(client: TestClient):
     overview = train_resp.json()
     assert overview["model"]["mode"] == "logistic_regression"
     assert overview["model"]["roc_auc"] >= 0.65
-    assert len(overview["model"]["feature_importance"]) == 10
+    assert len(overview["model"]["feature_importance"]) == 12
     assert len(overview["model"]["weekday_stats"]) == 7
 
     recs_resp = client.post("/recommendations/generate", json={"actor": "ops.lead"})

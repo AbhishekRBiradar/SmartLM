@@ -5,7 +5,7 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 from app.clock import get_today
 from app.config import settings
-from app.models import Customer, DeliveryAttempt, Shipment, ShipmentPiece
+from app.models import Customer, DeliveryAttempt, HubOperation, Shipment, ShipmentPiece
 from app.services.audit import record_audit
 from app.services.ops_metadata import build_ops_metadata
 from app.services.state_machine import DISPATCHED_STATES, count_scanned_pieces
@@ -107,6 +107,11 @@ def shipment_to_list_item(
         "dimensions_cm": ops["dimensions_cm"],
         "package_contents": ops["package_contents"],
         "attempt_count": ops["attempt_count"],
+        "carrier_code": getattr(s, "carrier_code", "generic") or "generic",
+        "current_hub_id": getattr(s, "current_hub_id", "HUB-BLR-01") or "HUB-BLR-01",
+        "requested_address": getattr(s, "requested_address", None),
+        "requested_pincode": getattr(s, "requested_pincode", None),
+        "address_change_status": getattr(s, "address_change_status", "none") or "none",
     }
 
 
@@ -134,6 +139,8 @@ def create_shipment_with_pieces(
     shipment_size: str = "small",
     weight_kg: float = 1.0,
     expected_box_count: int = 1,
+    carrier_code: str = "generic",
+    current_hub_id: str | None = None,
     actor: str = "supervisor",
 ) -> Shipment:
     """Create a new Master AWB shipment together with its expected child pieces."""
@@ -157,6 +164,11 @@ def create_shipment_with_pieces(
     if pay_mode not in {"cod", "prepaid"}:
         raise HTTPException(status_code=400, detail="payment_mode must be 'cod' or 'prepaid'")
 
+    resolved_hub = (current_hub_id or "").strip()[:64]
+    if not resolved_hub:
+        hub = db.query(HubOperation).first()
+        resolved_hub = hub.hub_id if hub else "HUB-BLR-01"
+
     shipment = Shipment(
         shipment_id=f"SHP-{uuid4().hex[:8].upper()}",
         master_awb=awb,
@@ -172,6 +184,8 @@ def create_shipment_with_pieces(
         shipment_size=shipment_size,
         weight_kg=weight_kg,
         expected_box_count=expected_box_count,
+        carrier_code=(carrier_code or "generic").strip().lower()[:32],
+        current_hub_id=resolved_hub,
         lifecycle_state="AT_HUB",
     )
     db.add(shipment)
@@ -188,6 +202,7 @@ def create_shipment_with_pieces(
                 child_awb=child_awb,
                 piece_number=idx,
                 scan_status="unscanned",
+                current_warehouse=resolved_hub,
             )
         )
 
@@ -209,6 +224,7 @@ def add_child_piece(
     shipment: Shipment,
     *,
     child_awb: str | None = None,
+    current_warehouse: str | None = None,
     actor: str = "supervisor",
 ) -> ShipmentPiece:
     """Register an additional child piece under a Master AWB and update expected_box_count."""
@@ -233,6 +249,7 @@ def add_child_piece(
         child_awb=code,
         piece_number=next_number,
         scan_status="unscanned",
+        current_warehouse=(current_warehouse or getattr(shipment, "current_hub_id", None) or "HUB-BLR-01").strip()[:64],
     )
     db.add(piece)
     shipment.expected_box_count = len(existing_pieces) + 1

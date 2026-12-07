@@ -13,6 +13,7 @@ export type ShipmentPiece = {
   child_awb: string
   piece_number: number
   scan_status: string
+  current_warehouse?: string | null
 }
 
 export type Shipment = {
@@ -61,6 +62,11 @@ export type Shipment = {
   dimensions_cm: string
   package_contents: string
   attempt_count: number
+  carrier_code?: string
+  current_hub_id?: string
+  requested_address?: string | null
+  requested_pincode?: string | null
+  address_change_status?: string
 }
 
 export type Summary = {
@@ -144,6 +150,20 @@ export type BatchSummary = {
   ready_count: number
   blocked_count: number
   can_close: boolean
+  vehicle_type?: string
+  max_weight_kg?: number
+  max_volume_units?: number
+  loaded_weight_kg?: number
+  loaded_volume_units?: number
+  weight_utilization_pct?: number
+  volume_utilization_pct?: number
+  vehicle_overloaded?: boolean
+  heavy_shipment_count?: number
+  unconfirmed_heavy_count?: number
+  unconfirmed_heavy_volume_pct?: number
+  displaced_standard_parcel_estimate?: number
+  address_change_count?: number
+  cross_hub_alert_count?: number
 }
 
 export type BatchShipmentItem = {
@@ -172,6 +192,7 @@ export type MissingShipment = {
   pieces_scanned: number
   pieces_expected: number
   missing_barcodes: string[]
+  other_warehouses?: string[]
 }
 
 export type HeldShipment = {
@@ -186,6 +207,30 @@ export type BatchDetail = BatchSummary & {
   blocking_issues: string[]
   missing_shipments: MissingShipment[]
   held_shipments: HeldShipment[]
+  unconfirmed_heavy_shipments?: {
+    shipment_id: string
+    master_awb: string
+    weight_kg: number
+    volume_units: number
+    estimated_displaced_standard_parcels: number
+    lifecycle_state: string
+  }[]
+  address_change_shipments?: {
+    shipment_id: string
+    master_awb: string
+    current_pincode: string
+    requested_address?: string | null
+    requested_pincode?: string | null
+    address_change_status: string
+  }[]
+  cross_hub_order_alerts?: {
+    shipment_id: string
+    master_awb: string
+    order_id: string
+    other_warehouses: string[]
+    detail: string
+  }[]
+  handling_advisories?: string[]
   shipments: BatchShipmentItem[]
   scans: BoxScan[]
 }
@@ -206,6 +251,7 @@ export type AuditLog = {
 
 export type DelhiveryImportResult = {
   filename: string
+  detected_carrier?: string
   rows_processed: number
   created_shipments: number
   updated_shipments: number
@@ -758,6 +804,9 @@ export type CustomerConfirmationResult = {
   preference: string
   recorded_response: string
   requested_date: string | null
+  requested_address?: string | null
+  requested_pincode?: string | null
+  address_change_status?: string
   shipment_state: string
   decision_engine_action: string
   hard_gate_active: boolean

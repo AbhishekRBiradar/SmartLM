@@ -51,6 +51,11 @@ class Shipment(Base):
     external_payload: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     assigned_rider: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
     bag_seal_no: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    carrier_code: Mapped[str] = mapped_column(String(32), default="generic", index=True)
+    current_hub_id: Mapped[str] = mapped_column(String(64), default="HUB-BLR-01")
+    requested_address: Mapped[str | None] = mapped_column(Text, nullable=True)
+    requested_pincode: Mapped[str | None] = mapped_column(String(12), nullable=True)
+    address_change_status: Mapped[str] = mapped_column(String(24), default="none")
     dispatch_batch_id: Mapped[str | None] = mapped_column(ForeignKey("dispatch_batches.batch_id"), nullable=True, index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), onupdate=func.now())
@@ -65,6 +70,7 @@ class ShipmentPiece(Base):
     child_awb: Mapped[str] = mapped_column(String(50), unique=True, nullable=False)
     piece_number: Mapped[int] = mapped_column(Integer, nullable=False)
     scan_status: Mapped[str] = mapped_column(String(12), default="unscanned")
+    current_warehouse: Mapped[str | None] = mapped_column(String(64), nullable=True)
     external_payload: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     shipment: Mapped["Shipment"] = relationship(back_populates="pieces")
     __table_args__ = (UniqueConstraint("shipment_id", "piece_number"),)
@@ -93,6 +99,9 @@ class DispatchBatch(Base):
     override_by: Mapped[str | None] = mapped_column(String(120))
     default_rider_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     bag_seal_no: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    vehicle_type: Mapped[str] = mapped_column(String(32), default="delivery_van")
+    max_weight_kg: Mapped[float] = mapped_column(Float, default=500.0)
+    max_volume_units: Mapped[int] = mapped_column(Integer, default=45)
 
 class BoxScan(Base):
     __tablename__ = "box_scans"

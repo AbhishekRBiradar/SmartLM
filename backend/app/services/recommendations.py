@@ -4,7 +4,7 @@ from fastapi import HTTPException
 from sqlalchemy.orm import Session, joinedload
 from app.clock import get_now, get_today
 from app.config import settings
-from app.models import CVInspection, CustomerContact, HubOperation, Recommendation, Shipment
+from app.models import CVInspection, CustomerContact, HubOperation, Recommendation, Shipment, ShipmentPiece
 from app.services.aging import evaluate_shipment_aging
 from app.services.audit import record_audit
 from app.services.dispatch import apply_hard_hold, release_hard_hold
@@ -20,6 +20,47 @@ from app.services.shipment_rules import (
     next_receiving_date,
 )
 from app.services.state_machine import ACTIVE_HUB_STATES, DISPATCHED_STATES, transition_shipment
+
+
+def _cross_warehouse_map(db: Session, shipments: list[Shipment]) -> dict[str, list[str]]:
+    """Detect missing pieces or order siblings located at another warehouse for each shipment."""
+    if not shipments:
+        return {}
+    ship_ids = [s.shipment_id for s in shipments]
+    order_ids = list({s.order_id for s in shipments if s.order_id})
+    hub = db.query(HubOperation).first()
+    default_hub = hub.hub_id if hub else "HUB-BLR-01"
+
+    pieces = db.query(ShipmentPiece).filter(ShipmentPiece.shipment_id.in_(ship_ids)).all()
+    siblings: list[Shipment] = []
+    if order_ids:
+        siblings = db.query(Shipment).filter(Shipment.order_id.in_(order_ids)).all()
+
+    by_ship_wh: dict[str, set[str]] = {}
+    ship_hub = {
+        s.shipment_id: (getattr(s, "current_hub_id", None) or default_hub).strip()
+        for s in shipments
+    }
+    for p in pieces:
+        p_wh = (getattr(p, "current_warehouse", None) or "").strip()
+        base_wh = ship_hub.get(p.shipment_id, default_hub)
+        if p.scan_status != "scanned" and p_wh and p_wh.lower() != base_wh.lower():
+            by_ship_wh.setdefault(p.shipment_id, set()).add(p_wh)
+
+    sib_by_order: dict[str, list[Shipment]] = {}
+    for sib in siblings:
+        sib_by_order.setdefault(sib.order_id, []).append(sib)
+
+    for s in shipments:
+        base_wh = ship_hub.get(s.shipment_id, default_hub)
+        for sib in sib_by_order.get(s.order_id, []):
+            if sib.shipment_id == s.shipment_id or sib.lifecycle_state not in ACTIVE_HUB_STATES:
+                continue
+            sib_wh = (getattr(sib, "current_hub_id", None) or default_hub).strip()
+            if sib_wh.lower() != base_wh.lower():
+                by_ship_wh.setdefault(s.shipment_id, set()).add(sib_wh)
+
+    return {sid: sorted(whs) for sid, whs in by_ship_wh.items() if whs}
 
 
 def _compute_urgency(hub_age: int, sla_deadline: date, today: date, days_early: int, state: str, cod: bool, damaged: bool = False, rto_tier: str = "low") -> str:
@@ -59,6 +100,7 @@ def _evaluate_shipment_core(
     mode: str,
     delivery_model=None,
     rto_model=None,
+    cross_hub_warehouses: list[str] | None = None,
 ) -> dict:
     """Unified SmartLM decision flow enforcing hard constraints before availability and ML risk."""
     c = s.customer
@@ -101,6 +143,11 @@ def _evaluate_shipment_core(
     action = "DISPATCH_TODAY"
 
     # STAGE 1: Hard operational safety & SLA constraints (cannot be bypassed by ML or preferences)
+    addr_change_status = getattr(s, "address_change_status", "none") or "none"
+    req_addr = getattr(s, "requested_address", None)
+    req_pin = getattr(s, "requested_pincode", None)
+    other_whs = list(cross_hub_warehouses or [])
+
     if s.lifecycle_state == "HELD" and s.hold_until and s.hold_until > today and hub_age < settings.max_hold_days and today < s.sla_deadline:
         action = "MAINTAIN_HOLD"
         hold_until = s.hold_until
@@ -112,6 +159,13 @@ def _evaluate_shipment_core(
         human_reasons.append(
             f"Damage inspection flagged {latest_cv.condition_grade} ({latest_cv.cv_integrity_score}/100) — inspect and keep off dock"
         )
+    elif addr_change_status in {"pending_reroute", "hub_transfer_required"}:
+        action = "VERIFY_ADDRESS"
+        reasons.append(f"ADDRESS_CHANGE_{addr_change_status.upper()}")
+        dest_hint = f"{req_addr or 'Address B'} ({req_pin})" if req_pin else (req_addr or "Address B")
+        human_reasons.append(
+            f"Customer requested delivery at alternate address [{dest_hint}] — verify reroute/hub zone before FE departs"
+        )
     elif hub_age >= settings.max_hold_days or today > s.sla_deadline:
         action = "ESCALATE_AGING"
         if hub_age >= settings.max_hold_days:
@@ -120,10 +174,16 @@ def _evaluate_shipment_core(
         if today > s.sla_deadline:
             reasons.append(f"PAST_SLA_{(today - s.sla_deadline).days}D")
             human_reasons.append(f"Past internal SLA by {(today - s.sla_deadline).days}d")
-    elif multi_partial_or_batched:
+    elif other_whs or multi_partial_or_batched:
         action = "RESOLVE_PIECES"
-        reasons.append(f"MISSING_PIECES_{scanned}_OF_{s.expected_box_count}")
-        human_reasons.append(f"Missing child scans ({scanned}/{s.expected_box_count} scanned)")
+        if other_whs:
+            reasons.append("CROSS_WAREHOUSE_CONSOLIDATION_PENDING")
+            human_reasons.append(
+                f"Order incomplete at {getattr(s, 'current_hub_id', 'HUB-BLR-01')} — remaining box/sibling in {', '.join(other_whs)}"
+            )
+        if incomplete_pieces:
+            reasons.append(f"MISSING_PIECES_{scanned}_OF_{s.expected_box_count}")
+            human_reasons.append(f"Missing child scans ({scanned}/{s.expected_box_count} scanned)")
         if s.dispatch_batch_id:
             reasons.append(f"BLOCKING_{s.dispatch_batch_id}")
     elif minor_scuff_critical:
@@ -293,15 +353,33 @@ def _evaluate_shipment_core(
         "HOLD_WEEKEND_B2B": f"Hold until {hold_until.isoformat() if hold_until else 'next receiving day'}",
         "HOLD_EARLY": f"Hold until {hold_until.isoformat() if hold_until else s.promised_date.isoformat()}",
         "MAINTAIN_HOLD": f"Maintain Hard Hold until {hold_until.isoformat() if hold_until else 'release'}",
-        "RESOLVE_PIECES": "Resolve missing box scans before dispatch",
+        "RESOLVE_PIECES": "Resolve missing box scans / cross-warehouse consolidation before dispatch",
+        "VERIFY_ADDRESS": "Verify alternate Address B & hold/reroute before FE departs",
         "INSPECT_DAMAGE": "Inspect parcel condition / apply damage Hard Hold",
         "ESCALATE_AGING": "Escalate aged/SLA-critical shipment immediately",
     }.get(action, action)
     why_line = "; ".join(dict.fromkeys(human_reasons)) if human_reasons else "Operational rules satisfied"
     decision_summary = f"{step_label} — {why_line}"
 
+    vehicle_handling = (
+        "Heavy base-layer load (confirm customer & verify lift/helper before batching)"
+        if avail["is_heavy"]
+        else "Fragile top-layer load (do not stack; require dock CV inspection)"
+        if s.shipment_type in {"fragile", "high_value"}
+        else "Standard parcel load"
+    )
+
     evidence = {
         "mode": mode,
+        "carrier_code": getattr(s, "carrier_code", "generic") or "generic",
+        "current_hub_id": getattr(s, "current_hub_id", "HUB-BLR-01") or "HUB-BLR-01",
+        "vehicle_handling_note": vehicle_handling,
+        "address_change": {
+            "status": addr_change_status,
+            "requested_address": req_addr,
+            "requested_pincode": req_pin,
+        },
+        "cross_hub_warehouses": other_whs,
         "availability": avail,
         "customer_confirmation": {
             "latest_channel": contact.channel if contact else None,
@@ -384,6 +462,7 @@ def evaluate_shipment_pipeline(db: Session, shipment_id: str, *, mode: str = "hy
     delivery_model = get_delivery_model(db) if clean_mode == "hybrid" else None
     rto_model = get_rto_model(db) if clean_mode == "hybrid" else None
 
+    cross_wh_map = _cross_warehouse_map(db, [s])
     result = _evaluate_shipment_core(
         s,
         today=today,
@@ -394,6 +473,7 @@ def evaluate_shipment_pipeline(db: Session, shipment_id: str, *, mode: str = "hy
         mode=clean_mode,
         delivery_model=delivery_model,
         rto_model=rto_model,
+        cross_hub_warehouses=cross_wh_map.get(s.shipment_id),
     )
     return {
         "shipment_id": s.shipment_id,
@@ -463,6 +543,7 @@ def evaluate_active_shipments_snapshot(
     shipment_ids = [s.shipment_id for s in shipments]
     scanned_map = get_scanned_counts_map(db, shipment_ids)
     cv_map = _latest_cv_map(db, shipment_ids)
+    cross_wh_map = _cross_warehouse_map(db, shipments)
 
     contacts = (
         db.query(CustomerContact)
@@ -495,6 +576,7 @@ def evaluate_active_shipments_snapshot(
             mode=clean_mode,
             delivery_model=delivery_model,
             rto_model=rto_model,
+            cross_hub_warehouses=cross_wh_map.get(s.shipment_id),
         )
         evaluated_rows.append((s, evaluated))
     return evaluated_rows
@@ -682,8 +764,8 @@ def apply_recommendation(
                 reason=reason,
                 action="RECOMMENDATION_ACCEPTED",
             )
-    elif action == "RESOLVE_PIECES":
-        if shipment.lifecycle_state in {"AT_HUB", "CUSTOMER_CONFIRMED", "CUSTOMER_RESCHEDULED"}:
+    elif action in {"RESOLVE_PIECES", "VERIFY_ADDRESS"}:
+        if shipment.lifecycle_state in {"AT_HUB", "AWAITING_CONFIRMATION", "CUSTOMER_CONFIRMED", "CUSTOMER_RESCHEDULED"}:
             transition_shipment(
                 db,
                 shipment,

@@ -15,6 +15,7 @@ from app.schemas import (
     HardHoldRequest,
     PieceOut,
     ReleaseHoldRequest,
+    ResolveAddressChangeRequest,
     ShipmentDetail,
     ShipmentListItem,
     SplitDispatchRequest,
@@ -28,6 +29,7 @@ from app.services.dispatch import (
     authorize_split_dispatch,
     release_hard_hold,
 )
+from app.services.recommendations import refresh_shipment_recommendation
 from app.services.shipment_rules import ALL_SEGMENTS
 from app.services.shipment_queries import (
     add_child_piece,
@@ -191,6 +193,8 @@ def create_shipment(
         shipment_size=payload.shipment_size,
         weight_kg=payload.weight_kg,
         expected_box_count=payload.expected_box_count,
+        carrier_code=payload.carrier_code,
+        current_hub_id=payload.current_hub_id,
         actor=current_user.username,
     )
     return _build_shipment_detail(db, s.shipment_id)
@@ -215,6 +219,7 @@ def _build_shipment_detail(db: Session, shipment_id: str) -> dict:
                     "child_awb": p.child_awb,
                     "piece_number": p.piece_number,
                     "scan_status": p.scan_status,
+                    "current_warehouse": getattr(p, "current_warehouse", None),
                 }
                 for p in ordered_pieces
             ],
@@ -294,7 +299,13 @@ def create_shipment_piece(
     db: Session = Depends(get_db),
 ):
     s = _load_shipment_or_404(db, shipment_id)
-    return add_child_piece(db, s, child_awb=payload.child_awb, actor=current_user.username)
+    return add_child_piece(
+        db,
+        s,
+        child_awb=payload.child_awb,
+        current_warehouse=payload.current_warehouse,
+        actor=current_user.username,
+    )
 
 
 @router.put("/shipments/{shipment_id}/expected-boxes", response_model=list[PieceOut])
@@ -395,4 +406,77 @@ def split_dispatch_shipment(
         actor=current_user.username,
         override_reason=payload.override_reason,
     )
+    return _build_shipment_detail(db, shipment_id)
+
+
+@router.post("/shipments/{shipment_id}/resolve-address", response_model=ShipmentDetail)
+def resolve_address_change(
+    shipment_id: str,
+    payload: ResolveAddressChangeRequest,
+    current_user: User = Depends(require_roles("supervisor", "admin")),
+    db: Session = Depends(get_db),
+):
+    s = _load_shipment_or_404(db, shipment_id, with_relations=True)
+    if payload.action == "approve_reroute":
+        if payload.approved_pincode and s.customer:
+            s.customer.pincode = payload.approved_pincode.strip()[:12]
+        elif s.requested_pincode and s.customer:
+            s.customer.pincode = s.requested_pincode.strip()[:12]
+        if payload.approved_address:
+            s.requested_address = payload.approved_address.strip()
+        s.address_change_status = "verified"
+        if s.lifecycle_state in {"AWAITING_CONFIRMATION", "DISPATCH_BLOCKED"}:
+            transition_shipment(
+                db,
+                s,
+                "AT_HUB",
+                actor=current_user.username,
+                reason=payload.reason,
+                action="ADDRESS_CHANGE_APPROVED",
+                details={
+                    "approved_pincode": s.customer.pincode if s.customer else None,
+                    "approved_address": s.requested_address,
+                },
+            )
+        else:
+            record_audit(
+                db,
+                actor=current_user.username,
+                supervisor_action="ADDRESS_CHANGE_APPROVED",
+                shipment_id=s.shipment_id,
+                override_reason=payload.reason,
+            )
+    elif payload.action == "transfer_hub":
+        s.address_change_status = "hub_transfer_required"
+        if payload.target_hub_id:
+            s.current_hub_id = payload.target_hub_id.strip()[:64]
+        apply_hard_hold(
+            db,
+            s,
+            actor=current_user.username,
+            reason=f"Cross-hub transfer for Address B: {payload.reason}",
+            hold_days=2,
+        )
+    else:
+        s.address_change_status = "none"
+        if s.lifecycle_state == "DISPATCH_BLOCKED":
+            transition_shipment(
+                db,
+                s,
+                "AT_HUB",
+                actor=current_user.username,
+                reason=payload.reason,
+                action="ADDRESS_KEEP_ORIGINAL",
+            )
+        else:
+            record_audit(
+                db,
+                actor=current_user.username,
+                supervisor_action="ADDRESS_KEEP_ORIGINAL",
+                shipment_id=s.shipment_id,
+                override_reason=payload.reason,
+            )
+    db.flush()
+    refresh_shipment_recommendation(db, s, mode="hybrid")
+    db.commit()
     return _build_shipment_detail(db, shipment_id)

@@ -173,7 +173,7 @@ def test_confirmation_link_issuance_security_and_pii_minimization(p23_env) -> No
     assert "560001" not in json.dumps(pdata)
     assert pdata["is_early_arrival"] is True
     assert pdata["is_heavy"] is True
-    assert pdata["allowed_preferences"] == ["accept_early", "keep_promised", "reschedule"]
+    assert pdata["allowed_preferences"] == ["accept_early", "keep_promised", "reschedule", "change_address"]
 
     # Tampered token rejected -> 401
     tampered = raw_token[:-4] + ("abcd" if not raw_token.endswith("abcd") else "wxyz")

@@ -15,6 +15,7 @@ from app.models import (
     ShipmentPiece,
 )
 from app.services.audit import record_audit
+from app.services.carrier_adapters import normalize_carrier_code
 from app.services.ml_predictor import get_delivery_model
 from app.services.recommendations import _evaluate_shipment_core, evaluate_active_shipments_snapshot
 from app.services.rto_predictor import get_rto_model
@@ -65,7 +66,7 @@ def _build_transient_customer(item) -> Customer:
     )
 
 
-def _upsert_external_entities(db: Session, item, customer_spec: Customer, today: date) -> Shipment:
+def _upsert_external_entities(db: Session, item, customer_spec: Customer, today: date, carrier_code: str) -> Shipment:
     customer = db.query(Customer).filter(Customer.customer_id == customer_spec.customer_id).first()
     if customer:
         customer.name = customer_spec.name
@@ -88,6 +89,12 @@ def _upsert_external_entities(db: Session, item, customer_spec: Customer, today:
     cod_amt = item.cod_amount if pay_mode == "cod" else 0
     boxes = max(1, int(item.expected_box_count))
     scanned = max(0, min(boxes, int(item.scanned_box_count if item.scanned_box_count is not None else boxes)))
+    hub_loc = (getattr(item, "current_hub_id", None) or "HUB-BLR-01").strip()[:64]
+    req_addr = getattr(item, "requested_address", None)
+    req_pin = getattr(item, "requested_pincode", None)
+    addr_stat = getattr(item, "address_change_status", "none") or "none"
+    if req_addr and addr_stat == "none":
+        addr_stat = "hub_transfer_required" if (req_pin and req_pin[:3] != customer.pincode[:3]) else "pending_reroute"
 
     existing = (
         db.query(Shipment)
@@ -110,6 +117,12 @@ def _upsert_external_entities(db: Session, item, customer_spec: Customer, today:
         s.expected_box_count = boxes
         s.split_authorized = item.split_authorized
         s.confirmed_delivery_date = item.confirmed_delivery_date
+        s.carrier_code = carrier_code
+        s.current_hub_id = hub_loc
+        if req_addr:
+            s.requested_address = req_addr
+            s.requested_pincode = req_pin
+            s.address_change_status = addr_stat
         s.external_source = "external_api"
         s.external_payload = item.model_dump(mode="json")
     else:
@@ -131,6 +144,11 @@ def _upsert_external_entities(db: Session, item, customer_spec: Customer, today:
             lifecycle_state=item.lifecycle_state,
             split_authorized=item.split_authorized,
             confirmed_delivery_date=item.confirmed_delivery_date,
+            carrier_code=carrier_code,
+            current_hub_id=hub_loc,
+            requested_address=req_addr,
+            requested_pincode=req_pin,
+            address_change_status=addr_stat,
             external_source="external_api",
             external_payload=item.model_dump(mode="json"),
         )
@@ -142,6 +160,8 @@ def _upsert_external_entities(db: Session, item, customer_spec: Customer, today:
         target_status = "scanned" if b <= scanned else "unscanned"
         if b <= len(existing_pieces):
             existing_pieces[b - 1].scan_status = target_status
+            if not existing_pieces[b - 1].current_warehouse:
+                existing_pieces[b - 1].current_warehouse = hub_loc
         else:
             db.add(
                 ShipmentPiece(
@@ -150,6 +170,7 @@ def _upsert_external_entities(db: Session, item, customer_spec: Customer, today:
                     child_awb=f"{awb}-B{b}",
                     piece_number=b,
                     scan_status=target_status,
+                    current_warehouse=hub_loc,
                 )
             )
     db.flush()
@@ -164,6 +185,7 @@ def evaluate_external_shipments(
     mode: str = "hybrid",
     target_date: date | None = None,
     persist: bool = False,
+    carrier: str | None = None,
     actor: str = "api_client",
 ) -> dict:
     """Evaluate external TMS/WMS shipment telemetry via SmartLM's 6-stage intelligence pipeline."""
@@ -204,8 +226,13 @@ def evaluate_external_shipments(
             for idx, att in enumerate(item.prior_attempts)
         ]
 
+        raw_item_carrier = getattr(item, "carrier_code", None) or carrier or "generic"
+        resolved_carrier = normalize_carrier_code(raw_item_carrier)
+        if resolved_carrier == "auto":
+            resolved_carrier = "generic"
+
         if persist:
-            s = _upsert_external_entities(db, item, cust, eval_date)
+            s = _upsert_external_entities(db, item, cust, eval_date, resolved_carrier)
             if prior_att_objs and len(s.attempts) == 0:
                 for a in prior_att_objs:
                     a.attempt_id = f"ATT-{uuid4().hex[:10].upper()}"
@@ -213,6 +240,11 @@ def evaluate_external_shipments(
                     s.attempts.append(a)
                 db.flush()
         else:
+            req_addr = getattr(item, "requested_address", None)
+            req_pin = getattr(item, "requested_pincode", None)
+            addr_stat = getattr(item, "address_change_status", "none") or "none"
+            if req_addr and addr_stat == "none":
+                addr_stat = "hub_transfer_required" if (req_pin and req_pin[:3] != cust.pincode[:3]) else "pending_reroute"
             s = Shipment(
                 shipment_id=(item.shipment_id or f"API-{awb}")[:36],
                 master_awb=awb,
@@ -231,6 +263,11 @@ def evaluate_external_shipments(
                 lifecycle_state=item.lifecycle_state,
                 split_authorized=item.split_authorized,
                 confirmed_delivery_date=item.confirmed_delivery_date,
+                carrier_code=resolved_carrier,
+                current_hub_id=(getattr(item, "current_hub_id", None) or "HUB-BLR-01").strip()[:64],
+                requested_address=req_addr,
+                requested_pincode=req_pin,
+                address_change_status=addr_stat,
             )
             s.customer = cust
             s.attempts = prior_att_objs

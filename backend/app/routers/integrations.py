@@ -13,6 +13,7 @@ from app.schemas import (
     WebhookCustomerResponseOut,
 )
 from app.services.auth import AuthPrincipal, require_principal
+from app.services.carrier_adapters import SUPPORTED_CARRIERS
 from app.services.confirmations import verify_and_process_customer_webhook
 from app.services.delhivery_csv import (
     DELHIVERY_COLUMNS,
@@ -28,6 +29,18 @@ from app.services.external_api import (
 )
 
 router = APIRouter(prefix="/integrations", tags=["integrations"])
+
+
+@router.get("/carriers")
+def list_supported_carriers(
+    _: AuthPrincipal = Depends(
+        require_principal(
+            allowed_roles=("scanner", "supervisor", "admin"),
+            allowed_scopes=("evaluate:read", "evaluate:write", "sheets:import", "shipments:read"),
+        )
+    ),
+):
+    return {"count": len(SUPPORTED_CARRIERS), "carriers": list(SUPPORTED_CARRIERS.values())}
 
 
 @router.get("/delhivery/columns")
@@ -59,6 +72,7 @@ def import_delhivery(
         filename=payload.filename,
         actor=principal.actor_label,
         auto_assign_batches=payload.auto_assign_batches,
+        carrier=payload.carrier,
     )
 
 
@@ -115,6 +129,7 @@ def import_carrier_sheet(
         content_base64=payload.content_base64,
         actor=principal.actor_label,
         auto_assign_batches=payload.auto_assign_batches,
+        carrier=payload.carrier,
     )
 
 
@@ -163,6 +178,7 @@ def evaluate_external_api(
         mode=payload.mode,
         target_date=payload.target_date,
         persist=payload.persist,
+        carrier=payload.carrier,
         actor=principal.actor_label,
     )
 

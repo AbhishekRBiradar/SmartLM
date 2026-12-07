@@ -1,11 +1,11 @@
 import math
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime, time
 from sqlalchemy.orm import Session, joinedload
 from app.clock import get_now
 from app.config import settings
-from app.models import Customer, DeliveryAttempt, Shipment
-from app.services.shipment_rules import effective_receiving_days, is_business_customer
+from app.models import Customer, CustomerContact, DeliveryAttempt, Shipment
+from app.services.shipment_rules import effective_receiving_days, is_business_customer, is_heavy_shipment
 
 FEATURE_SPECS: list[tuple[str, str]] = [
     ("is_receiving_day", "Customer receives on attempt weekday"),
@@ -18,6 +18,8 @@ FEATURE_SPECS: list[tuple[str, str]] = [
     ("is_special_handling", "High-value or fragile shipment"),
     ("customer_hist_rate", "Customer smoothed prior success rate"),
     ("pincode_hist_rate", "Pincode smoothed delivery rate"),
+    ("is_heavy", "Heavy or bulky freight (>=15kg)"),
+    ("prior_confirm_rate", "Customer pre-dispatch confirmation acceptance rate"),
 ]
 
 
@@ -29,6 +31,7 @@ class TrainedDeliveryModel:
     stds: list[float]
     customer_rates: dict[str, float]
     pincode_rates: dict[str, float]
+    confirm_rates: dict[str, float]
     global_rate: float
     train_samples: int
     test_samples: int
@@ -78,6 +81,7 @@ def _extract_features(
     attempt_weekday: int,
     customer_rate: float,
     pincode_rate: float,
+    confirm_rate: float = 0.65,
 ) -> list[float]:
     rec_days = effective_receiving_days(customer)
     return [
@@ -91,7 +95,33 @@ def _extract_features(
         1.0 if shipment.shipment_type in {"high_value", "fragile"} else 0.0,
         customer_rate,
         pincode_rate,
+        1.0 if is_heavy_shipment(shipment) else 0.0,
+        confirm_rate,
     ]
+
+
+def _customer_confirm_rates_before(
+    contacts: list[tuple[datetime | None, str | None, str | None]],
+    *,
+    cutoff_date: date | None = None,
+    default_rate: float = 0.65,
+) -> dict[str, float]:
+    """Compute smoothed confirmation acceptance rates strictly from prior customer contacts."""
+    counts: dict[str, list[int]] = {}
+    cutoff_dt = datetime.combine(cutoff_date, time(0, 0)) if cutoff_date else None
+    for contact_time, response, cid in contacts:
+        if cutoff_dt is not None and contact_time and contact_time >= cutoff_dt:
+            continue
+        if not cid:
+            continue
+        counts.setdefault(cid, [0, 0])
+        counts[cid][0] += 1 if response == "confirmed" else 0
+        counts[cid][1] += 1
+    prior = 3.0
+    return {
+        cid: (conf + prior * default_rate) / (tot + prior)
+        for cid, (conf, tot) in counts.items()
+    }
 
 
 def _bind_url(db: Session) -> str:
@@ -156,6 +186,14 @@ def train_delivery_model(db: Session) -> TrainedDeliveryModel:
         key=lambda r: r["pincode"],
     )
 
+    all_contacts = (
+        db.query(CustomerContact.contact_time, CustomerContact.response, Shipment.customer_id)
+        .join(Shipment, CustomerContact.shipment_id == Shipment.shipment_id)
+        .order_by(CustomerContact.contact_time.asc())
+        .all()
+    )
+    all_confirm_rates = _customer_confirm_rates_before(all_contacts)
+
     prior = 5.0
     n_feat = len(FEATURE_SPECS)
     if len(attempts) < 25:
@@ -181,12 +219,13 @@ def train_delivery_model(db: Session) -> TrainedDeliveryModel:
         }
         # Fallback domain priors when DB has minimal historical attempt rows
         model = TrainedDeliveryModel(
-            weights=[0.95, 0.10, 0.15, -0.55, -0.25, -0.15, -0.10, -0.05, 0.85, 0.35],
+            weights=[0.95, 0.10, 0.15, -0.55, -0.25, -0.15, -0.10, -0.05, 0.85, 0.35, -0.28, 0.55],
             bias=0.65,
             means=[0.5] * n_feat,
             stds=[0.5] * n_feat,
             customer_rates=customer_rates,
             pincode_rates=pincode_rates,
+            confirm_rates=all_confirm_rates,
             global_rate=all_global_rate,
             train_samples=len(attempts),
             test_samples=0,
@@ -203,7 +242,7 @@ def train_delivery_model(db: Session) -> TrainedDeliveryModel:
             mode="prior_fallback",
         )
         _CACHED_MODEL = model
-        _CACHED_KEY = (_bind_url(db), len(attempts))
+        _CACHED_KEY = (_bind_url(db), len(attempts), len(all_contacts))
         return model
 
     # Strict chronological 80/20 split: fit customer & pincode Empirical-Bayes priors strictly on train_att (zero leak)
@@ -236,6 +275,9 @@ def train_delivery_model(db: Session) -> TrainedDeliveryModel:
         for pin, (succ, cnt) in pin_totals.items()
     }
 
+    train_max_date = train_attempts[-1].attempt_date if train_attempts else None
+    train_confirm_rates = _customer_confirm_rates_before(all_contacts, cutoff_date=train_max_date)
+
     train_set: list[tuple[list[float], int]] = []
     for att in train_attempts:
         s = att.shipment
@@ -247,7 +289,8 @@ def train_delivery_model(db: Session) -> TrainedDeliveryModel:
         loo_cust = ((c_succ - y) + prior * global_rate) / ((c_cnt - 1) + prior) if c_cnt > 1 else global_rate
         p_succ, p_cnt = pin_totals.get(c.pincode, [0, 0])
         loo_pin = ((p_succ - y) + prior * global_rate) / ((p_cnt - 1) + prior) if p_cnt > 1 else global_rate
-        train_set.append((_extract_features(s, c, att.day_of_week, loo_cust, loo_pin), y))
+        conf_rate = train_confirm_rates.get(c.customer_id, 0.65)
+        train_set.append((_extract_features(s, c, att.day_of_week, loo_cust, loo_pin, conf_rate), y))
 
     test_set: list[tuple[list[float], int]] = []
     for att in test_attempts:
@@ -258,7 +301,8 @@ def train_delivery_model(db: Session) -> TrainedDeliveryModel:
         y = 1 if att.outcome == "success" else 0
         c_rate = customer_rates.get(c.customer_id, global_rate)
         p_rate = pincode_rates.get(c.pincode, global_rate)
-        test_set.append((_extract_features(s, c, att.day_of_week, c_rate, p_rate), y))
+        conf_rate = train_confirm_rates.get(c.customer_id, 0.65)
+        test_set.append((_extract_features(s, c, att.day_of_week, c_rate, p_rate, conf_rate), y))
 
     # Standardize features on train split only
     means = [0.0] * n_feat
@@ -346,6 +390,7 @@ def train_delivery_model(db: Session) -> TrainedDeliveryModel:
         stds=stds,
         customer_rates=customer_rates,
         pincode_rates=pincode_rates,
+        confirm_rates=all_confirm_rates,
         global_rate=global_rate,
         train_samples=len(train_set),
         test_samples=len(test_set),
@@ -362,7 +407,7 @@ def train_delivery_model(db: Session) -> TrainedDeliveryModel:
         mode="logistic_regression",
     )
     _CACHED_MODEL = model
-    _CACHED_KEY = (_bind_url(db), len(attempts))
+    _CACHED_KEY = (_bind_url(db), len(attempts), len(all_contacts))
     return model
 
 
@@ -370,7 +415,8 @@ def get_delivery_model(db: Session, *, force_retrain: bool = False) -> TrainedDe
     """Return cached Logistic Regression model or train on historical attempts."""
     bind_url = _bind_url(db)
     attempt_count = db.query(DeliveryAttempt).count()
-    key = (bind_url, attempt_count)
+    contact_count = db.query(CustomerContact).count()
+    key = (bind_url, attempt_count, contact_count)
     if _CACHED_MODEL is None or _CACHED_KEY != key or force_retrain:
         return train_delivery_model(db)
     return _CACHED_MODEL
@@ -385,7 +431,8 @@ def predict_delivery_probability(
     """Predict first-attempt delivery probability for a shipment on target_date."""
     cust_rate = model.customer_rates.get(customer.customer_id, model.global_rate)
     pin_rate = model.pincode_rates.get(customer.pincode, model.global_rate)
-    raw = _extract_features(shipment, customer, target_date.weekday(), cust_rate, pin_rate)
+    conf_rate = model.confirm_rates.get(customer.customer_id, 0.65)
+    raw = _extract_features(shipment, customer, target_date.weekday(), cust_rate, pin_rate, conf_rate)
     z = model.bias + sum(
         model.weights[j] * ((raw[j] - model.means[j]) / model.stds[j])
         for j in range(len(FEATURE_SPECS))
@@ -424,7 +471,8 @@ def explain_prediction_shap(
     """Compute exact additive Linear SHAP contributions in log-odds space and probability deltas."""
     cust_rate = model.customer_rates.get(customer.customer_id, model.global_rate)
     pin_rate = model.pincode_rates.get(customer.pincode, model.global_rate)
-    raw = _extract_features(shipment, customer, target_date.weekday(), cust_rate, pin_rate)
+    conf_rate = model.confirm_rates.get(customer.customer_id, 0.65)
+    raw = _extract_features(shipment, customer, target_date.weekday(), cust_rate, pin_rate, conf_rate)
 
     base_log_odds = model.bias
     base_prob = _sigmoid(base_log_odds)

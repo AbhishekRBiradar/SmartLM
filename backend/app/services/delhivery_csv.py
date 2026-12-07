@@ -18,6 +18,7 @@ from app.models import (
     ShipmentPiece,
 )
 from app.services.audit import record_audit
+from app.services.carrier_adapters import CARRIER_HEADER_ALIASES, detect_carrier_code
 from app.services.ops_metadata import build_ops_metadata
 from app.services.state_machine import ACTIVE_HUB_STATES, DISPATCHED_STATES
 from app.services.xlsx_parser import build_minimal_xlsx_bytes, decode_base64_payload, parse_xlsx_rows
@@ -147,79 +148,7 @@ _NORM_HEADER_MAP: dict[str, str] = {
 }
 _NORM_HEADER_MAP["longitude"] = "Lonitude"
 
-_GENERIC_ALIAS_MAP: dict[str, str] = {
-    "awb": "Waybill",
-    "awb number": "Waybill",
-    "awb no": "Waybill",
-    "waybill no": "Waybill",
-    "waybill number": "Waybill",
-    "tracking id": "Waybill",
-    "tracking number": "Waybill",
-    "child awb": "Waybill",
-    "master awb": "Master waybill number",
-    "master_awb": "Master waybill number",
-    "master waybill": "Master waybill number",
-    "parent awb": "Master waybill number",
-    "consignee": "Client",
-    "customer": "Client",
-    "customer name": "Client",
-    "receiver": "Client",
-    "pincode": "PIN",
-    "pin code": "PIN",
-    "postal code": "PIN",
-    "zip": "PIN",
-    "promise date": "Client Promise Date",
-    "promised date": "Client Promise Date",
-    "promised_date": "Client Promise Date",
-    "edd": "Client Promise Date",
-    "delivery date": "Client Promise Date",
-    "sla": "Internal Promise",
-    "sla date": "Internal Promise",
-    "sla deadline": "Internal Promise",
-    "sla_deadline": "Internal Promise",
-    "arrival date": "Incoming date",
-    "hub arrival": "Incoming date",
-    "hub arrival date": "Incoming date",
-    "hub_arrival_date": "Incoming date",
-    "payment mode": "Payment Type",
-    "payment_mode": "Payment Type",
-    "pay mode": "Payment Type",
-    "cod": "COD Amount",
-    "cod amt": "COD Amount",
-    "cod_amount": "COD Amount",
-    "order value": "Amount",
-    "order_value": "Amount",
-    "invoice value": "Amount",
-    "weight kg": "Weight",
-    "weight_kg": "Weight",
-    "weight (kg)": "Weight",
-    "dead weight": "Weight",
-    "boxes": "MPS Count",
-    "box count": "MPS Count",
-    "expected_box_count": "MPS Count",
-    "piece count": "MPS Count",
-    "pieces": "MPS Count",
-    "order id": "Order #",
-    "order_id": "Order #",
-    "order no": "Order #",
-    "reference no": "Order #",
-    "status": "Current Status",
-    "lifecycle state": "Current Status",
-    "lifecycle_state": "Current Status",
-    "customer type": "Type",
-    "customer_type": "Type",
-    "segment": "Type",
-    "batch": "Dispatch Num",
-    "batch id": "Dispatch Num",
-    "dispatch_batch_id": "Dispatch Num",
-    "bag seal": "Bag seal no",
-    "seal no": "Bag seal no",
-    "bag_seal_no": "Bag seal no",
-    "attempts": "Attempt Count",
-    "attempt_count": "Attempt Count",
-}
-
-for _alias, _canon in _GENERIC_ALIAS_MAP.items():
+for _alias, _canon in CARRIER_HEADER_ALIASES.items():
     _NORM_HEADER_MAP.setdefault(_alias, _canon)
     _NORM_HEADER_MAP.setdefault(_alias.replace("_", " "), _canon)
 
@@ -252,7 +181,9 @@ def _normalize_row(raw_row: dict[str | None, str | None]) -> dict[str, str]:
             continue
         clean_key = re.sub(r"\s+", " ", k.strip().lower())
         canonical = _NORM_HEADER_MAP.get(clean_key, k.strip())
-        normalized[canonical] = _clean_cell(v)
+        cleaned = _clean_cell(v)
+        if canonical not in normalized or not normalized[canonical]:
+            normalized[canonical] = cleaned
     return normalized
 
 
@@ -326,10 +257,10 @@ def _derive_size(weight_kg: float) -> str:
 def _derive_payment(row: dict[str, str]) -> tuple[str, int]:
     pay_raw = (row.get("Payment Type") or row.get("Type") or row.get("Pickup Payment Mode") or "").lower()
     cod_val = max(0, _parse_int(row.get("COD Amount")) or 0)
-    if "cod" in pay_raw or "cash" in pay_raw:
+    if any(tok in pay_raw for tok in ("cod", "cash", "to pay", "topay", "to_pay", "collect")):
         amt = cod_val or max(0, _parse_int(row.get("Amount")) or 0)
         return "cod", amt
-    if "pre" in pay_raw or "ppd" in pay_raw or "paid" in pay_raw:
+    if any(tok in pay_raw for tok in ("pre", "ppd", "paid", "tbb")):
         return "prepaid", 0
     if cod_val > 0:
         return "cod", cod_val
@@ -441,10 +372,12 @@ def _import_normalized_rows(
     filename: str,
     actor: str = "supervisor",
     auto_assign_batches: bool = True,
+    carrier: str = "auto",
     source_tag: str = "delhivery_csv",
     audit_action: str = "DELHIVERY_CSV_IMPORT",
 ) -> dict:
-    """Normalize generic/Delhivery row dicts, group MPS rows by Master waybill, and upsert into SmartLM."""
+    """Normalize any supported carrier row dicts, group MPS rows by Master AWB, and upsert into SmartLM."""
+    raw_headers = list(raw_rows[0].keys()) if raw_rows else []
     rows: list[dict[str, str]] = []
     warnings: list[str] = []
     for idx, raw_row in enumerate(raw_rows, start=2):
@@ -462,6 +395,15 @@ def _import_normalized_rows(
 
     if not rows:
         raise HTTPException(status_code=400, detail="No valid shipment rows found in uploaded sheet")
+
+    detected_carrier = detect_carrier_code(
+        explicit_carrier=carrier,
+        filename=filename,
+        raw_headers=[str(h) for h in raw_headers if h is not None],
+        sample_row=rows[0],
+    )
+    hub_default_row = db.query(HubOperation).first()
+    default_hub_id = hub_default_row.hub_id if hub_default_row else "HUB-BLR-01"
 
     grouped: dict[str, list[dict[str, str]]] = {}
     for row in rows:
@@ -532,6 +474,26 @@ def _import_normalized_rows(
         derived_state = _derive_lifecycle_state(primary)
 
         customer = _derive_customer(db, primary)
+        row_carrier = (
+            detect_carrier_code(explicit_carrier=primary.get("Carrier"))
+            if primary.get("Carrier")
+            else detected_carrier
+        )
+        current_wh = (
+            primary.get("Current Warehouse")
+            or primary.get("In Center")
+            or primary.get("Dispatch Center")
+            or default_hub_id
+        ).strip()[:64]
+        req_addr = (primary.get("Requested Address") or "").strip() or None
+        req_pin_digits = re.sub(r"\D", "", primary.get("Requested Pincode") or "")[:6]
+        req_pin = req_pin_digits if req_pin_digits else None
+        addr_status = (
+            ("hub_transfer_required" if (req_pin and req_pin[:3] != customer.pincode[:3]) else "pending_reroute")
+            if req_addr
+            else "none"
+        )
+
         existing = (
             db.query(Shipment)
             .options(joinedload(Shipment.pieces), joinedload(Shipment.attempts))
@@ -553,6 +515,12 @@ def _import_normalized_rows(
             shipment.shipment_size = size
             shipment.weight_kg = weight_kg
             shipment.expected_box_count = max(shipment.expected_box_count, expected_boxes)
+            shipment.carrier_code = row_carrier
+            shipment.current_hub_id = current_wh
+            if req_addr:
+                shipment.requested_address = req_addr
+                shipment.requested_pincode = req_pin
+                shipment.address_change_status = addr_status
             shipment.external_source = source_tag
             shipment.external_payload = primary
             if primary.get("Bag seal no"):
@@ -580,6 +548,11 @@ def _import_normalized_rows(
                 weight_kg=weight_kg,
                 expected_box_count=expected_boxes,
                 lifecycle_state=derived_state,
+                carrier_code=row_carrier,
+                current_hub_id=current_wh,
+                requested_address=req_addr,
+                requested_pincode=req_pin,
+                address_change_status=addr_status,
                 external_source=source_tag,
                 external_payload=primary,
                 bag_seal_no=(primary.get("Bag seal no") or None),
@@ -608,11 +581,18 @@ def _import_normalized_rows(
 
         for row in group:
             child_code = (row.get("Waybill") or "").strip().upper()
+            piece_wh = (
+                row.get("Piece Warehouse")
+                or row.get("Current Warehouse")
+                or row.get("In Center")
+                or current_wh
+            ).strip()[:64]
             if not child_code:
                 child_code = f"{master_awb}-B{next_num}"
             if child_code in by_child:
                 p = by_child[child_code]
                 p.external_payload = row
+                p.current_warehouse = piece_wh
                 if piece_scanned_from_csv:
                     p.scan_status = "scanned"
                 pieces_linked += 1
@@ -638,6 +618,7 @@ def _import_normalized_rows(
             if placeholder is not None:
                 placeholder.child_awb = child_code[:50]
                 placeholder.external_payload = row
+                placeholder.current_warehouse = piece_wh
                 if piece_scanned_from_csv:
                     placeholder.scan_status = "scanned"
                 by_child[child_code] = placeholder
@@ -648,6 +629,7 @@ def _import_normalized_rows(
                     child_awb=child_code[:50],
                     piece_number=next_num,
                     scan_status="scanned" if piece_scanned_from_csv else "unscanned",
+                    current_warehouse=piece_wh,
                     external_payload=row,
                 )
                 db.add(new_p)
@@ -725,6 +707,7 @@ def _import_normalized_rows(
 
     return {
         "filename": filename,
+        "detected_carrier": detected_carrier,
         "rows_processed": len(rows),
         "created_shipments": created_shipments,
         "updated_shipments": updated_shipments,
@@ -743,6 +726,7 @@ def import_delhivery_csv(
     filename: str = "delhivery.csv",
     actor: str = "supervisor",
     auto_assign_batches: bool = True,
+    carrier: str = "delhivery",
 ) -> dict:
     """Parse a Delhivery CSV/TSV export, group MPS rows by Master waybill, and upsert into SmartLM."""
     raw_rows = _parse_csv_rows(csv_text)
@@ -752,6 +736,7 @@ def import_delhivery_csv(
         filename=filename,
         actor=actor,
         auto_assign_batches=auto_assign_batches,
+        carrier=carrier,
         source_tag="delhivery_csv",
         audit_action="DELHIVERY_CSV_IMPORT",
     )
@@ -765,6 +750,7 @@ def import_spreadsheet(
     content_base64: str | None = None,
     actor: str = "supervisor",
     auto_assign_batches: bool = True,
+    carrier: str = "auto",
 ) -> dict:
     """Parse an .xlsx Excel workbook or flexible carrier CSV/TSV upload and ingest into SmartLM."""
     lower_name = (filename or "shipments.csv").strip().lower()
@@ -798,6 +784,7 @@ def import_spreadsheet(
         filename=filename,
         actor=actor,
         auto_assign_batches=auto_assign_batches,
+        carrier=carrier,
         source_tag="excel_xlsx" if is_xlsx else "sheet_csv",
         audit_action="SPREADSHEET_IMPORT",
     )

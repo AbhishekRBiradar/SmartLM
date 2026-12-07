@@ -4,13 +4,39 @@ from fastapi import HTTPException
 from sqlalchemy.orm import Session, joinedload
 from app.clock import get_now, get_today
 from app.config import settings
-from app.models import BoxScan, DispatchBatch, HubOperation, Shipment, ShipmentPiece
+from app.models import BoxScan, CVInspection, DispatchBatch, HubOperation, Shipment, ShipmentPiece
 from app.services.audit import record_audit
+from app.services.shipment_rules import is_heavy_shipment
 from app.services.state_machine import (
+    ACTIVE_HUB_STATES,
     DISPATCHED_STATES,
     count_scanned_pieces,
     transition_shipment,
 )
+
+VEHICLE_PROFILES: dict[str, tuple[float, int]] = {
+    "bike_ev": (45.0, 12),
+    "delivery_van": (500.0, 45),
+    "mini_truck": (1500.0, 95),
+    "heavy_truck": (4000.0, 200),
+}
+SIZE_UNITS: dict[str, int] = {"small": 1, "medium": 2, "large": 4, "bulky": 7}
+
+
+def _resolve_vehicle_limits(
+    vehicle_type: str | None,
+    max_weight_kg: float | None,
+    max_volume_units: int | None,
+) -> tuple[str, float, int]:
+    vtype = (vehicle_type or "delivery_van").strip().lower()
+    if vtype not in VEHICLE_PROFILES:
+        vtype = "delivery_van"
+    def_w, def_u = VEHICLE_PROFILES[vtype]
+    return (
+        vtype,
+        float(max_weight_kg if max_weight_kg is not None else def_w),
+        int(max_volume_units if max_volume_units is not None else def_u),
+    )
 
 
 def _next_batch_id(db: Session) -> str:
@@ -30,6 +56,9 @@ def create_batch(
     cut_off_time: str = "09:00",
     default_rider_id: str | None = None,
     bag_seal_no: str | None = None,
+    vehicle_type: str = "delivery_van",
+    max_weight_kg: float | None = None,
+    max_volume_units: int | None = None,
     actor: str = "supervisor",
 ) -> DispatchBatch:
     """Create an open dispatch batch for operational validation."""
@@ -42,6 +71,8 @@ def create_batch(
         hub = db.query(HubOperation).first()
         resolved_hub = hub.hub_id if hub else "HUB-BLR-01"
 
+    vtype, cap_w, cap_u = _resolve_vehicle_limits(vehicle_type, max_weight_kg, max_volume_units)
+
     batch = DispatchBatch(
         batch_id=resolved_id,
         hub_id=resolved_hub,
@@ -51,6 +82,9 @@ def create_batch(
         validation_status="pending",
         default_rider_id=(default_rider_id or "").strip().upper() or None,
         bag_seal_no=(bag_seal_no or "").strip().upper() or None,
+        vehicle_type=vtype,
+        max_weight_kg=cap_w,
+        max_volume_units=cap_u,
     )
     db.add(batch)
     db.flush()
@@ -87,6 +121,11 @@ def assign_shipments_to_batch(
             raise HTTPException(status_code=404, detail=f"Shipment '{sid}' not found")
         if s.lifecycle_state == "HELD":
             raise HTTPException(status_code=409, detail=f"Shipment {s.master_awb} is on Hard Hold; release hold before batch assignment")
+        if getattr(s, "address_change_status", "none") == "hub_transfer_required":
+            raise HTTPException(
+                status_code=409,
+                detail=f"Shipment {s.master_awb} requires cross-hub transfer for requested Address B; resolve address first",
+            )
         if s.lifecycle_state in DISPATCHED_STATES:
             raise HTTPException(status_code=409, detail=f"Shipment {s.master_awb} is already in state {s.lifecycle_state}")
         if s.dispatch_batch_id and s.dispatch_batch_id != batch.batch_id:
@@ -122,14 +161,30 @@ def update_batch_manifest(
     *,
     default_rider_id: str | None = None,
     bag_seal_no: str | None = None,
+    vehicle_type: str | None = None,
+    max_weight_kg: float | None = None,
+    max_volume_units: int | None = None,
     shipment_updates: list[dict] | None = None,
     actor: str = "supervisor",
 ) -> DispatchBatch:
-    """Update rider and Bag seal no metadata on a batch and its assigned shipments."""
+    """Update rider, vehicle capacity, and Bag seal no metadata on a batch and its assigned shipments."""
     if default_rider_id is not None:
         batch.default_rider_id = default_rider_id.strip().upper() or None
     if bag_seal_no is not None:
         batch.bag_seal_no = bag_seal_no.strip().upper() or None
+    if vehicle_type is not None or max_weight_kg is not None or max_volume_units is not None:
+        vtype, cap_w, cap_u = _resolve_vehicle_limits(
+            vehicle_type or getattr(batch, "vehicle_type", "delivery_van"),
+            max_weight_kg if max_weight_kg is not None else (
+                None if vehicle_type is not None else getattr(batch, "max_weight_kg", 500.0)
+            ),
+            max_volume_units if max_volume_units is not None else (
+                None if vehicle_type is not None else getattr(batch, "max_volume_units", 45)
+            ),
+        )
+        batch.vehicle_type = vtype
+        batch.max_weight_kg = cap_w
+        batch.max_volume_units = cap_u
 
     assigned_shipments = (
         db.query(Shipment).filter(Shipment.dispatch_batch_id == batch.batch_id).all()
@@ -402,7 +457,7 @@ def evaluate_batch_validation(
     mutate_states: bool = False,
     actor: str = "supervisor",
 ) -> dict:
-    """Evaluate missing pieces, held shipments, and barcode anomalies for a batch."""
+    """Evaluate missing pieces, unconfirmed heavy loads, vehicle utilization, address changes, cross-hub splits, and scan anomalies."""
     shipments = (
         db.query(Shipment)
         .options(joinedload(Shipment.customer), joinedload(Shipment.pieces))
@@ -417,12 +472,44 @@ def evaluate_batch_validation(
         .all()
     )
 
+    shipment_ids = [s.shipment_id for s in shipments]
+    order_ids = list({s.order_id for s in shipments if s.order_id})
+    siblings_by_order: dict[str, list[Shipment]] = {}
+    if order_ids:
+        all_order_rows = db.query(Shipment).filter(Shipment.order_id.in_(order_ids)).all()
+        for row in all_order_rows:
+            siblings_by_order.setdefault(row.order_id, []).append(row)
+
+    latest_cv_by_ship: dict[str, CVInspection] = {}
+    if shipment_ids:
+        cv_rows = (
+            db.query(CVInspection)
+            .filter(CVInspection.shipment_id.in_(shipment_ids))
+            .order_by(CVInspection.inspected_at.desc())
+            .all()
+        )
+        for cv in cv_rows:
+            latest_cv_by_ship.setdefault(cv.shipment_id, cv)
+
     missing_shipments: list[dict] = []
     held_shipments: list[dict] = []
+    damaged_shipments: list[dict] = []
+    unconfirmed_heavy_shipments: list[dict] = []
+    address_change_shipments: list[dict] = []
+    cross_hub_order_alerts: list[dict] = []
+    handling_advisories: list[str] = []
+
     ready_count = 0
     blocked_count = 0
     total_expected = 0
     total_scanned = 0
+    loaded_weight_kg = 0.0
+    loaded_volume_units = 0
+    heavy_shipment_count = 0
+    unconfirmed_heavy_units = 0
+    displaced_std_est = 0
+    has_fragile = False
+    uninspected_sensitive = 0
 
     for s in shipments:
         ordered_pieces = sorted(s.pieces, key=lambda p: p.piece_number)
@@ -431,6 +518,60 @@ def evaluate_batch_validation(
         scanned_count = len(scanned_pieces)
         total_expected += s.expected_box_count
         total_scanned += scanned_count
+
+        units = SIZE_UNITS.get(s.shipment_size, 1)
+        loaded_weight_kg += float(s.weight_kg or 0.0)
+        loaded_volume_units += units
+
+        heavy = is_heavy_shipment(s)
+        if heavy:
+            heavy_shipment_count += 1
+        if s.shipment_type in {"fragile", "high_value"}:
+            has_fragile = True
+
+        latest_cv = latest_cv_by_ship.get(s.shipment_id)
+        if (heavy or s.shipment_type == "fragile") and latest_cv is None:
+            uninspected_sensitive += 1
+
+        # Cross-warehouse checks: missing child boxes at other warehouses or sibling order shipments at other centers
+        other_piece_warehouses = (
+            []
+            if s.split_authorized
+            else sorted(
+                {
+                    p.current_warehouse.strip()
+                    for p in ordered_pieces
+                    if p.scan_status != "scanned"
+                    and getattr(p, "current_warehouse", None)
+                    and p.current_warehouse.strip().lower() != batch.hub_id.strip().lower()
+                }
+            )
+        )
+        siblings = siblings_by_order.get(s.order_id, [])
+        other_sibling_warehouses = sorted(
+            {
+                (getattr(sib, "current_hub_id", None) or batch.hub_id).strip()
+                for sib in siblings
+                if sib.shipment_id != s.shipment_id
+                and sib.lifecycle_state in ACTIVE_HUB_STATES
+                and (getattr(sib, "current_hub_id", None) or batch.hub_id).strip().lower()
+                != batch.hub_id.strip().lower()
+            }
+        )
+        combined_other_wh = sorted(set(other_piece_warehouses) | set(other_sibling_warehouses))
+        if combined_other_wh:
+            cross_hub_order_alerts.append(
+                {
+                    "shipment_id": s.shipment_id,
+                    "master_awb": s.master_awb,
+                    "order_id": s.order_id,
+                    "other_warehouses": combined_other_wh,
+                    "detail": (
+                        f"Order {s.order_id} ({s.master_awb}): pending box/sibling shipment "
+                        f"held at {', '.join(combined_other_wh)} (not at {batch.hub_id})"
+                    ),
+                }
+            )
 
         if s.lifecycle_state == "HELD":
             held_shipments.append(
@@ -443,18 +584,60 @@ def evaluate_batch_validation(
             blocked_count += 1
             continue
 
-        is_complete = scanned_count >= s.expected_box_count and s.expected_box_count >= 1
-        is_split_ready = bool(s.split_authorized) and scanned_count > 0
+        if latest_cv and latest_cv.condition_grade == "DAMAGED_HOLD":
+            damaged_shipments.append(
+                {
+                    "shipment_id": s.shipment_id,
+                    "master_awb": s.master_awb,
+                    "condition_grade": latest_cv.condition_grade,
+                    "cv_integrity_score": latest_cv.cv_integrity_score,
+                }
+            )
+            blocked_count += 1
+            continue
 
-        if not is_complete and not is_split_ready:
+        addr_stat = getattr(s, "address_change_status", "none") or "none"
+        if addr_stat in {"pending_reroute", "hub_transfer_required"}:
             if mutate_states and s.lifecycle_state not in {"DISPATCH_BLOCKED", *DISPATCHED_STATES}:
                 transition_shipment(
                     db,
                     s,
                     "DISPATCH_BLOCKED",
                     actor=actor,
+                    action="ADDRESS_REROUTE_BLOCKED",
+                    reason=f"Pending delivery address change to {getattr(s, 'requested_pincode', None) or 'Address B'}",
+                    batch_id=batch.batch_id,
+                )
+            address_change_shipments.append(
+                {
+                    "shipment_id": s.shipment_id,
+                    "master_awb": s.master_awb,
+                    "current_pincode": s.customer.pincode if s.customer else "",
+                    "requested_address": getattr(s, "requested_address", None),
+                    "requested_pincode": getattr(s, "requested_pincode", None),
+                    "address_change_status": addr_stat,
+                }
+            )
+            blocked_count += 1
+            continue
+
+        is_complete = scanned_count >= s.expected_box_count and s.expected_box_count >= 1
+        is_split_ready = bool(s.split_authorized) and scanned_count > 0
+
+        if not is_complete and not is_split_ready:
+            if mutate_states and s.lifecycle_state not in {"DISPATCH_BLOCKED", *DISPATCHED_STATES}:
+                wh_note = (
+                    f" (at {', '.join(other_piece_warehouses)})"
+                    if other_piece_warehouses
+                    else ""
+                )
+                transition_shipment(
+                    db,
+                    s,
+                    "DISPATCH_BLOCKED",
+                    actor=actor,
                     action="VALIDATION_BLOCKED",
-                    reason=f"Missing {len(missing_barcodes)} piece(s): {', '.join(missing_barcodes) or 'unscanned'}",
+                    reason=f"Missing {len(missing_barcodes)} piece(s): {', '.join(missing_barcodes) or 'unscanned'}{wh_note}",
                     batch_id=batch.batch_id,
                 )
             blocked_count += 1
@@ -465,24 +648,65 @@ def evaluate_batch_validation(
                     "pieces_scanned": scanned_count,
                     "pieces_expected": s.expected_box_count,
                     "missing_barcodes": missing_barcodes,
+                    "other_warehouses": other_piece_warehouses,
                 }
             )
-        else:
-            if (
-                mutate_states
-                and batch.status == "open"
-                and s.lifecycle_state in {"AT_HUB", "CUSTOMER_CONFIRMED", "CUSTOMER_RESCHEDULED", "DISPATCH_BLOCKED"}
-            ):
-                transition_shipment(
-                    db,
-                    s,
-                    "READY_FOR_DISPATCH",
-                    actor=actor,
-                    action="VALIDATION_PASSED",
-                    reason=f"Batch {batch.batch_id} validation passed",
-                    batch_id=batch.batch_id,
-                )
-            ready_count += 1
+            continue
+
+        if heavy and s.lifecycle_state != "CUSTOMER_CONFIRMED":
+            unconfirmed_heavy_units += units
+            est_disp = max(1, round(units / 1.5))
+            displaced_std_est += est_disp
+            unconfirmed_heavy_shipments.append(
+                {
+                    "shipment_id": s.shipment_id,
+                    "master_awb": s.master_awb,
+                    "weight_kg": round(float(s.weight_kg or 0.0), 1),
+                    "volume_units": units,
+                    "estimated_displaced_standard_parcels": est_disp,
+                    "lifecycle_state": s.lifecycle_state,
+                }
+            )
+            blocked_count += 1
+            continue
+
+        if (
+            mutate_states
+            and batch.status == "open"
+            and s.lifecycle_state in {"AT_HUB", "CUSTOMER_CONFIRMED", "CUSTOMER_RESCHEDULED", "DISPATCH_BLOCKED"}
+        ):
+            transition_shipment(
+                db,
+                s,
+                "READY_FOR_DISPATCH",
+                actor=actor,
+                action="VALIDATION_PASSED",
+                reason=f"Batch {batch.batch_id} validation passed",
+                batch_id=batch.batch_id,
+            )
+        ready_count += 1
+
+    vtype = getattr(batch, "vehicle_type", "delivery_van") or "delivery_van"
+    max_w = float(getattr(batch, "max_weight_kg", 500.0) or 500.0)
+    max_u = int(getattr(batch, "max_volume_units", 45) or 45)
+    loaded_weight_kg = round(loaded_weight_kg, 2)
+    weight_util_pct = round((loaded_weight_kg / max_w) * 100.0, 1) if max_w > 0 else 0.0
+    volume_util_pct = round((loaded_volume_units / max_u) * 100.0, 1) if max_u > 0 else 0.0
+    vehicle_overloaded = loaded_weight_kg > max_w or loaded_volume_units > max_u
+    unconf_heavy_vol_pct = round((unconfirmed_heavy_units / max_u) * 100.0, 1) if max_u > 0 else 0.0
+
+    if heavy_shipment_count > 0 and has_fragile:
+        handling_advisories.append(
+            "Mixed heavy & fragile load: load heavy boxes on vehicle floor base and isolate fragile parcels on top shelving."
+        )
+    elif heavy_shipment_count > 0:
+        handling_advisories.append(
+            "Heavy freight present: verify pre-dispatch customer slot confirmation and lift-gate / helper assignment."
+        )
+    if uninspected_sensitive > 0:
+        handling_advisories.append(
+            f"{uninspected_sensitive} heavy/fragile parcel(s) have no dock CV photo check logged yet — inspect condition before bay loading."
+        )
 
     duplicate_scans = [sc for sc in scans if sc.scan_outcome == "duplicate"]
     excess_scans = [sc for sc in scans if sc.scan_outcome == "excess"]
@@ -497,10 +721,30 @@ def evaluate_batch_validation(
         blocking_issues.append(
             f"{len(held_shipments)} shipment(s) on Hard Hold must be removed from the batch"
         )
+    if damaged_shipments:
+        blocking_issues.append(
+            f"{len(damaged_shipments)} shipment(s) flagged DAMAGED_HOLD by dock CV inspection must be detached before dispatch"
+        )
+    if address_change_shipments:
+        blocking_issues.append(
+            f"{len(address_change_shipments)} shipment(s) have unverified Address A -> B delivery changes pending reroute resolution"
+        )
     if missing_shipments:
         missing_count = sum(m["pieces_expected"] - m["pieces_scanned"] for m in missing_shipments)
         blocking_issues.append(
             f"{len(missing_shipments)} shipment(s) missing {missing_count} box scan(s) (scan, Hard Hold, or Authorize Split)"
+        )
+    if unconfirmed_heavy_shipments:
+        blocking_issues.append(
+            f"{len(unconfirmed_heavy_shipments)} heavy shipment(s) ({unconf_heavy_vol_pct}% vehicle space, ~{displaced_std_est} std parcels) lack customer confirmation"
+        )
+    if cross_hub_order_alerts:
+        blocking_issues.append(
+            f"{len(cross_hub_order_alerts)} shipment(s) belong to orders with boxes/shipments still in another warehouse"
+        )
+    if vehicle_overloaded:
+        blocking_issues.append(
+            f"Vehicle capacity exceeded ({loaded_weight_kg}/{max_w} kg, {loaded_volume_units}/{max_u} vol units) — upgrade vehicle or detach loads"
         )
     if unresolved_excess:
         blocking_issues.append(f"{len(unresolved_excess)} unresolved excess barcode scan(s)")
@@ -524,6 +768,25 @@ def evaluate_batch_validation(
         "blocked_count": blocked_count,
         "missing_shipments": missing_shipments,
         "held_shipments": held_shipments,
+        "damaged_shipments": damaged_shipments,
+        "unconfirmed_heavy_shipments": unconfirmed_heavy_shipments,
+        "address_change_shipments": address_change_shipments,
+        "cross_hub_order_alerts": cross_hub_order_alerts,
+        "handling_advisories": handling_advisories,
+        "vehicle_type": vtype,
+        "max_weight_kg": max_w,
+        "max_volume_units": max_u,
+        "loaded_weight_kg": loaded_weight_kg,
+        "loaded_volume_units": loaded_volume_units,
+        "weight_utilization_pct": weight_util_pct,
+        "volume_utilization_pct": volume_util_pct,
+        "vehicle_overloaded": vehicle_overloaded,
+        "heavy_shipment_count": heavy_shipment_count,
+        "unconfirmed_heavy_count": len(unconfirmed_heavy_shipments),
+        "unconfirmed_heavy_volume_pct": unconf_heavy_vol_pct,
+        "displaced_standard_parcel_estimate": displaced_std_est,
+        "address_change_count": len(address_change_shipments),
+        "cross_hub_alert_count": len(cross_hub_order_alerts),
         "duplicate_count": len(duplicate_scans),
         "excess_count": len(excess_scans),
         "foreign_count": len(foreign_scans),
@@ -542,7 +805,7 @@ def close_batch(
     override_reason: str | None = None,
     force_override: bool = False,
 ) -> dict:
-    """Validate and close a dispatch batch, enforcing missing-piece and anomaly gates."""
+    """Validate and close a dispatch batch, enforcing MPS, CV damage, address-change, heavy-confirm, and vehicle capacity gates."""
     if batch.status == "closed":
         raise HTTPException(status_code=409, detail=f"Batch {batch.batch_id} is already closed")
 
@@ -551,6 +814,8 @@ def close_batch(
         len(report["shipments"]) == 0
         or len(report["held_shipments"]) > 0
         or len(report["missing_shipments"]) > 0
+        or len(report["damaged_shipments"]) > 0
+        or len(report["address_change_shipments"]) > 0
     )
 
     if hard_blockers_exist:
@@ -570,12 +835,19 @@ def close_batch(
                 "blocking_issues": report["blocking_issues"],
                 "missing_shipments": report["missing_shipments"],
                 "held_shipments": report["held_shipments"],
+                "address_change_shipments": report["address_change_shipments"],
             },
         )
 
-    unresolved_anomalies = report["unresolved_excess_count"] + report["unresolved_foreign_count"]
+    overridable_blockers = (
+        report["unresolved_excess_count"]
+        + report["unresolved_foreign_count"]
+        + report["unconfirmed_heavy_count"]
+        + report["cross_hub_alert_count"]
+        + (1 if report["vehicle_overloaded"] else 0)
+    )
     used_override = False
-    if unresolved_anomalies > 0:
+    if overridable_blockers > 0:
         if not force_override or not (override_reason and override_reason.strip()):
             record_audit(
                 db,
@@ -589,8 +861,10 @@ def close_batch(
             raise HTTPException(
                 status_code=409,
                 detail={
-                    "message": "Resolve excess/foreign barcode scans or supply a supervisor override_reason",
+                    "message": "Resolve unconfirmed heavy loads, cross-hub alerts, capacity, or scan anomalies (or supply a supervisor override_reason)",
                     "blocking_issues": report["blocking_issues"],
+                    "unconfirmed_heavy_shipments": report["unconfirmed_heavy_shipments"],
+                    "cross_hub_order_alerts": report["cross_hub_order_alerts"],
                 },
             )
         for sc in report["scans"]:

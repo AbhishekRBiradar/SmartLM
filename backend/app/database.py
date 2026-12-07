@@ -23,12 +23,21 @@ _COLUMN_MIGRATIONS: dict[str, list[tuple[str, str, str]]] = {
         ("external_payload", "JSON", "JSONB"),
         ("assigned_rider", "VARCHAR(36)", "VARCHAR(36)"),
         ("bag_seal_no", "VARCHAR(64)", "VARCHAR(64)"),
+        ("carrier_code", "VARCHAR(32) DEFAULT 'generic'", "VARCHAR(32) DEFAULT 'generic'"),
+        ("current_hub_id", "VARCHAR(64) DEFAULT 'HUB-BLR-01'", "VARCHAR(64) DEFAULT 'HUB-BLR-01'"),
+        ("requested_address", "TEXT", "TEXT"),
+        ("requested_pincode", "VARCHAR(12)", "VARCHAR(12)"),
+        ("address_change_status", "VARCHAR(24) DEFAULT 'none'", "VARCHAR(24) DEFAULT 'none'"),
     ],
     "dispatch_batches": [
         ("default_rider_id", "VARCHAR(36)", "VARCHAR(36)"),
         ("bag_seal_no", "VARCHAR(64)", "VARCHAR(64)"),
+        ("vehicle_type", "VARCHAR(32) DEFAULT 'delivery_van'", "VARCHAR(32) DEFAULT 'delivery_van'"),
+        ("max_weight_kg", "FLOAT DEFAULT 500.0", "DOUBLE PRECISION DEFAULT 500.0"),
+        ("max_volume_units", "INTEGER DEFAULT 45", "INTEGER DEFAULT 45"),
     ],
     "shipment_pieces": [
+        ("current_warehouse", "VARCHAR(64)", "VARCHAR(64)"),
         ("external_payload", "JSON", "JSONB"),
     ],
     "box_scans": [

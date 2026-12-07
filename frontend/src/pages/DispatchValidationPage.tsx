@@ -15,6 +15,7 @@ import {
   Split,
   Tag,
   Trash2,
+  Truck,
   X,
 } from 'lucide-react'
 import {
@@ -67,6 +68,7 @@ export default function DispatchValidationPage() {
   const [assignId, setAssignId] = useState('')
   const [defaultRiderInput, setDefaultRiderInput] = useState<string | null>(null)
   const [batchSealInput, setBatchSealInput] = useState<string | null>(null)
+  const [vehicleTypeInput, setVehicleTypeInput] = useState<string | null>(null)
   const [rowRiderEdits, setRowRiderEdits] = useState<Record<string, string>>({})
   const [rowSealEdits, setRowSealEdits] = useState<Record<string, string>>({})
   const [modalPrompt, setModalPrompt] = useState<{
@@ -227,16 +229,18 @@ export default function DispatchValidationPage() {
     mutationFn: (payload: {
       default_rider_id?: string
       bag_seal_no?: string
+      vehicle_type?: string
       shipment_updates?: { shipment_id: string; assigned_rider?: string; bag_seal_no?: string }[]
     }) => updateBatchManifest(activeBatchId, payload),
     onSuccess: () => {
       setDefaultRiderInput(null)
       setBatchSealInput(null)
+      setVehicleTypeInput(null)
       invalidate()
       pushToast({
         tone: 'success',
-        title: 'Manifest rider & bag seal updated',
-        detail: `Run-sheet PDF grouping synced for ${activeBatchId}.`,
+        title: 'Manifest & vehicle capacity updated',
+        detail: `Run-sheet PDF grouping & vehicle limits synced for ${activeBatchId}.`,
       })
     },
     onError: (e: Error) =>
@@ -563,11 +567,15 @@ export default function DispatchValidationPage() {
 
               {batch.status === 'open' && (
                 <div className="stack mt-sm">
-                  {(batch.unresolved_excess_count > 0 || batch.unresolved_foreign_count > 0) && (
+                  {(batch.unresolved_excess_count > 0 ||
+                    batch.unresolved_foreign_count > 0 ||
+                    (batch.unconfirmed_heavy_count ?? 0) > 0 ||
+                    (batch.cross_hub_alert_count ?? 0) > 0 ||
+                    Boolean(batch.vehicle_overloaded)) && (
                     <input
                       value={overrideReason}
                       onChange={(e) => setOverrideReason(e.target.value)}
-                      placeholder="Optional supervisor override reason for unresolved excess/foreign scans"
+                      placeholder="Optional supervisor override reason (anomalies / heavy confirm / capacity / cross-hub)"
                     />
                   )}
                   <div className="inline-controls">
@@ -595,6 +603,58 @@ export default function DispatchValidationPage() {
             </div>
           </section>
 
+          <section className="panel">
+            <div className="inspector-card-head">
+              <small>VEHICLE SPACE UTILIZATION &amp; HEAVY/REROUTE GUARDRAILS</small>
+              <span className={batch.vehicle_overloaded ? 'bad' : 'mono-chip'}>
+                <Truck size={12} /> {(batch.vehicle_type ?? 'delivery_van').replaceAll('_', ' ').toUpperCase()} ·{' '}
+                {batch.loaded_weight_kg ?? 0}/{batch.max_weight_kg ?? 500} KG ({batch.weight_utilization_pct ?? 0}%) ·{' '}
+                {batch.loaded_volume_units ?? 0}/{batch.max_volume_units ?? 45} VOL ({batch.volume_utilization_pct ?? 0}%)
+              </span>
+            </div>
+
+            {(batch.unconfirmed_heavy_count ?? 0) > 0 && (
+              <div className="error mt-sm">
+                <b>
+                  {batch.unconfirmed_heavy_count} unconfirmed heavy load(s) occupy{' '}
+                  {batch.unconfirmed_heavy_volume_pct ?? 0}% of vehicle capacity (~
+                  {batch.displaced_standard_parcel_estimate ?? 0} standard parcels displaced).
+                </b>{' '}
+                Collect customer confirmation before loading or detach to free van space.
+              </div>
+            )}
+
+            {(batch.address_change_shipments ?? []).length > 0 && (
+              <div className="error mt-sm">
+                <b>Address A → B Reroute Pending:</b>{' '}
+                {(batch.address_change_shipments ?? [])
+                  .map(
+                    (a) =>
+                      `${a.master_awb} (${a.current_pincode} → ${a.requested_pincode || 'new address'})`
+                  )
+                  .join(', ')}{' '}
+                — resolve before route departure.
+              </div>
+            )}
+
+            {(batch.cross_hub_order_alerts ?? []).length > 0 && (
+              <div className="error mt-sm">
+                <b>Cross-Warehouse Split Alert:</b>{' '}
+                {(batch.cross_hub_order_alerts ?? []).map((c) => c.detail).join(' · ')}
+              </div>
+            )}
+
+            {(batch.handling_advisories ?? []).length > 0 && (
+              <div className="pills mt-sm">
+                {(batch.handling_advisories ?? []).map((adv) => (
+                  <span key={adv} className="mono-chip">
+                    {adv}
+                  </span>
+                ))}
+              </div>
+            )}
+          </section>
+
           <section>
             <div className="sectionhead">
               <div>
@@ -604,6 +664,16 @@ export default function DispatchValidationPage() {
               <div className="inline-controls">
                 {canSupervise && (
                   <>
+                    <select
+                      className="select-sm"
+                      value={vehicleTypeInput ?? batch.vehicle_type ?? 'delivery_van'}
+                      onChange={(e) => setVehicleTypeInput(e.target.value)}
+                    >
+                      <option value="bike_ev">EV Two-Wheeler (45kg / 12u)</option>
+                      <option value="delivery_van">Delivery Van (500kg / 45u)</option>
+                      <option value="mini_truck">Mini Truck (1500kg / 95u)</option>
+                      <option value="heavy_truck">Heavy Truck (4000kg / 200u)</option>
+                    </select>
                     <input
                       className="input-sm"
                       value={defaultRiderInput ?? batch.default_rider_id ?? ''}
@@ -622,6 +692,7 @@ export default function DispatchValidationPage() {
                       disabled={manifestMut.isPending}
                       onClick={() =>
                         manifestMut.mutate({
+                          vehicle_type: vehicleTypeInput ?? batch.vehicle_type ?? 'delivery_van',
                           default_rider_id: (defaultRiderInput ?? batch.default_rider_id ?? '').trim(),
                           bag_seal_no: (batchSealInput ?? batch.bag_seal_no ?? '').trim(),
                           shipment_updates: batch.shipments.map((s) => ({
@@ -633,7 +704,7 @@ export default function DispatchValidationPage() {
                         })
                       }
                     >
-                      <Save size={12} /> Save Rider/Bag Manifest
+                      <Save size={12} /> Save Rider/Vehicle Manifest
                     </button>
                   </>
                 )}

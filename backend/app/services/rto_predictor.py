@@ -1,10 +1,10 @@
 import math
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime, time
 from sqlalchemy.orm import Session, joinedload
 from app.clock import get_now
 from app.config import settings
-from app.models import Customer, DeliveryAttempt, Shipment
+from app.models import Customer, CustomerContact, DeliveryAttempt, Shipment
 from app.services.shipment_rules import effective_receiving_days, is_business_customer, is_heavy_shipment
 
 RTO_FEATURE_SPECS: list[tuple[str, str]] = [
@@ -20,6 +20,8 @@ RTO_FEATURE_SPECS: list[tuple[str, str]] = [
     ("is_fragile_or_hv", "Fragile or high-value category"),
     ("customer_rto_rate", "Historical customer smoothed RTO rate"),
     ("pincode_rto_rate", "Historical pincode smoothed RTO rate"),
+    ("customer_no_response_rate", "Prior outreach non-response / decline ratio"),
+    ("address_change_pending", "Unresolved delivery Address B mismatch"),
 ]
 
 
@@ -31,6 +33,7 @@ class TrainedRtoModel:
     stds: list[float]
     customer_rto_rates: dict[str, float]
     pincode_rto_rates: dict[str, float]
+    customer_no_response_rates: dict[str, float]
     global_rto_rate: float
     decision_threshold: float
     train_samples: int
@@ -89,12 +92,14 @@ def _extract_rto_features(
     prior_attempts: list[DeliveryAttempt],
     customer_rto_rate: float,
     pincode_rto_rate: float,
+    no_response_rate: float = 0.25,
 ) -> list[float]:
     rec_days = effective_receiving_days(customer)
     failed = [a for a in prior_attempts if a.outcome != "success"]
     refusal = any(a.outcome == "refused" or a.failure_reason == "refused" for a in failed)
     addr_issue = any(a.outcome == "address_issue" or a.failure_reason == "address_issue" for a in failed)
     early_no = 1.0 if (shipment.hub_arrival_date < shipment.promised_date and customer.accepts_early_delivery == "no") else 0.0
+    addr_mismatch = 1.0 if getattr(shipment, "address_change_status", "none") in {"pending_reroute", "hub_transfer_required"} else 0.0
 
     return [
         1.0 if shipment.payment_mode == "cod" else 0.0,
@@ -109,7 +114,32 @@ def _extract_rto_features(
         1.0 if shipment.shipment_type in {"fragile", "high_value"} else 0.0,
         customer_rto_rate,
         pincode_rto_rate,
+        no_response_rate,
+        addr_mismatch,
     ]
+
+
+def _customer_no_response_before(
+    contacts: list[tuple[datetime | None, str | None, str | None]],
+    *,
+    cutoff_date: date | None = None,
+    default_rate: float = 0.25,
+) -> dict[str, float]:
+    counts: dict[str, list[int]] = {}
+    cutoff_dt = datetime.combine(cutoff_date, time(0, 0)) if cutoff_date else None
+    for contact_time, response, cid in contacts:
+        if cutoff_dt is not None and contact_time and contact_time >= cutoff_dt:
+            continue
+        if not cid:
+            continue
+        counts.setdefault(cid, [0, 0])
+        counts[cid][0] += 1 if response in {"no_response", "declined_early", "address_change"} else 0
+        counts[cid][1] += 1
+    prior = 3.0
+    return {
+        cid: (nr + prior * default_rate) / (tot + prior)
+        for cid, (nr, tot) in counts.items()
+    }
 
 
 def train_rto_model(db: Session) -> TrainedRtoModel:
@@ -124,17 +154,26 @@ def train_rto_model(db: Session) -> TrainedRtoModel:
         .all()
     )
 
+    all_contacts = (
+        db.query(CustomerContact.contact_time, CustomerContact.response, Shipment.customer_id)
+        .join(Shipment, CustomerContact.shipment_id == Shipment.shipment_id)
+        .order_by(CustomerContact.contact_time.asc())
+        .all()
+    )
+    all_nr_rates = _customer_no_response_before(all_contacts)
+
     n_feat = len(RTO_FEATURE_SPECS)
     total_completed = len(shipments)
 
     if total_completed < 30 or not any(s.lifecycle_state == "RTO" for s in shipments):
         model = TrainedRtoModel(
-            weights=[0.65, 0.45, 0.85, 0.70, 0.55, 0.15, 0.80, 0.50, 0.30, 0.10, 0.75, 0.35],
+            weights=[0.65, 0.45, 0.85, 0.70, 0.55, 0.15, 0.80, 0.50, 0.30, 0.10, 0.75, 0.35, 0.45, 0.90],
             bias=-1.45,
             means=[0.5] * n_feat,
             stds=[0.5] * n_feat,
             customer_rto_rates={},
             pincode_rto_rates={},
+            customer_no_response_rates=all_nr_rates,
             global_rto_rate=0.18,
             decision_threshold=0.35,
             train_samples=total_completed,
@@ -152,7 +191,7 @@ def train_rto_model(db: Session) -> TrainedRtoModel:
             validation_strategy="chronological_80_20_zero_leak",
         )
         _CACHED_RTO_MODEL = model
-        _CACHED_RTO_KEY = (_bind_url(db), total_completed)
+        _CACHED_RTO_KEY = (_bind_url(db), total_completed, len(all_contacts))
         return model
 
     # Chronological 80/20 split prevents temporal and shipment-level leakage
@@ -186,6 +225,9 @@ def train_rto_model(db: Session) -> TrainedRtoModel:
         for pin, (r_sum, cnt) in pin_totals.items()
     }
 
+    train_max_date = train_shipments[-1].promised_date if train_shipments else None
+    train_nr_rates = _customer_no_response_before(all_contacts, cutoff_date=train_max_date)
+
     def build_row(s: Shipment, is_train: bool) -> tuple[list[float], int] | None:
         if not s.customer:
             return None
@@ -204,7 +246,8 @@ def train_rto_model(db: Session) -> TrainedRtoModel:
             c_rate = customer_rto_rates.get(s.customer.customer_id, global_rto)
             p_rate = pincode_rto_rates.get(s.customer.pincode, global_rto)
 
-        x = _extract_rto_features(s, s.customer, target_day, prior_att, c_rate, p_rate)
+        nr_rate = train_nr_rates.get(s.customer.customer_id, 0.25)
+        x = _extract_rto_features(s, s.customer, target_day, prior_att, c_rate, p_rate, nr_rate)
         return (x, y)
 
     train_rows = [r for s in train_shipments if (r := build_row(s, True)) is not None]
@@ -314,6 +357,7 @@ def train_rto_model(db: Session) -> TrainedRtoModel:
         stds=stds,
         customer_rto_rates=customer_rto_rates,
         pincode_rto_rates=pincode_rto_rates,
+        customer_no_response_rates=all_nr_rates,
         global_rto_rate=global_rto,
         decision_threshold=threshold,
         train_samples=len(X_train),
@@ -331,7 +375,7 @@ def train_rto_model(db: Session) -> TrainedRtoModel:
         validation_strategy="chronological_80_20_zero_leak",
     )
     _CACHED_RTO_MODEL = model
-    _CACHED_RTO_KEY = (_bind_url(db), total_completed)
+    _CACHED_RTO_KEY = (_bind_url(db), total_completed, len(all_contacts))
     return model
 
 
@@ -339,7 +383,8 @@ def get_rto_model(db: Session, *, force_retrain: bool = False) -> TrainedRtoMode
     """Return cached shipment-level RTO predictor or train fresh."""
     bind_url = _bind_url(db)
     completed_count = db.query(Shipment).filter(Shipment.lifecycle_state.in_(["DELIVERED", "RTO"])).count()
-    key = (bind_url, completed_count)
+    contact_count = db.query(CustomerContact).count()
+    key = (bind_url, completed_count, contact_count)
     if _CACHED_RTO_MODEL is None or _CACHED_RTO_KEY != key or force_retrain:
         return train_rto_model(db)
     return _CACHED_RTO_MODEL
@@ -355,7 +400,8 @@ def score_rto_probability_for_attempts(
     """Compute leak-free logistic regression RTO probability given explicit prior attempts."""
     c_rate = model.customer_rto_rates.get(customer.customer_id, model.global_rto_rate)
     p_rate = model.pincode_rto_rates.get(customer.pincode, model.global_rto_rate)
-    raw = _extract_rto_features(shipment, customer, target_date, prior_attempts, c_rate, p_rate)
+    nr_rate = model.customer_no_response_rates.get(customer.customer_id, 0.25)
+    raw = _extract_rto_features(shipment, customer, target_date, prior_attempts, c_rate, p_rate, nr_rate)
     z = model.bias + sum(
         model.weights[idx] * ((raw[idx] - model.means[idx]) / model.stds[idx])
         for idx in range(len(RTO_FEATURE_SPECS))
@@ -372,8 +418,9 @@ def predict_shipment_rto(
     """Predict shipment-level RTO probability, risk tier, and supervisor-friendly SHAP risk drivers."""
     c_rate = model.customer_rto_rates.get(customer.customer_id, model.global_rto_rate)
     p_rate = model.pincode_rto_rates.get(customer.pincode, model.global_rto_rate)
+    nr_rate = model.customer_no_response_rates.get(customer.customer_id, 0.25)
     attempts = list(shipment.attempts) if "attempts" in shipment.__dict__ else []
-    raw = _extract_rto_features(shipment, customer, target_date, attempts, c_rate, p_rate)
+    raw = _extract_rto_features(shipment, customer, target_date, attempts, c_rate, p_rate, nr_rate)
 
     base_z = model.bias
     base_prob = _sigmoid(base_z)
@@ -422,8 +469,10 @@ def predict_shipment_rto(
     if risk_tier in {"high", "elevated"}:
         if shipment.payment_mode == "cod":
             preventive_actions.append("Confirm COD readiness via WhatsApp/IVR before dispatch")
-        if any(a.outcome == "address_issue" for a in attempts):
-            preventive_actions.append("Verify consignee PIN/landmark before releasing load")
+        if getattr(shipment, "address_change_status", "none") in {"pending_reroute", "hub_transfer_required"} or any(
+            a.outcome == "address_issue" for a in attempts
+        ):
+            preventive_actions.append("Verify consignee PIN / Address B before releasing load onto vehicle")
         if not preventive_actions:
             preventive_actions.append("Hold for explicit customer slot confirmation before OFD")
 

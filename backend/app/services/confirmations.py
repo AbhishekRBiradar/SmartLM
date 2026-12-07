@@ -6,6 +6,7 @@ import base64
 import hashlib
 import hmac
 import json
+import re
 import time
 from datetime import date, datetime, timedelta, timezone
 from uuid import uuid4
@@ -27,7 +28,7 @@ from app.models import (
 from app.schemas import CustomerWebhookPayload
 from app.services.api_keys import normalize_utc_naive, utc_now_naive
 from app.services.audit import record_audit
-from app.services.recommendations import refresh_shipment_recommendation
+from app.services.recommendations import evaluate_active_shipments_snapshot, refresh_shipment_recommendation
 from app.services.shipment_rules import is_heavy_shipment
 from app.services.state_machine import DISPATCHED_STATES, transition_shipment
 
@@ -49,6 +50,11 @@ _PREFERENCE_ALIASES: dict[str, str] = {
     "rescheduled": "reschedule",
     "alternate_date": "reschedule",
     "another_date": "reschedule",
+    "change_address": "change_address",
+    "address_change": "change_address",
+    "alternate_address": "change_address",
+    "update_address": "change_address",
+    "different_address": "change_address",
 }
 
 HARD_GATE_ACTIONS: frozenset[str] = frozenset(
@@ -56,6 +62,7 @@ HARD_GATE_ACTIONS: frozenset[str] = frozenset(
         "MAINTAIN_HOLD",
         "INSPECT_DAMAGE",
         "RESOLVE_PIECES",
+        "VERIFY_ADDRESS",
         "ESCALATE_AGING",
         "HOLD_WEEKEND_B2B",
     }
@@ -198,7 +205,7 @@ def create_confirmation_link(
     exp_epoch = now_epoch + hours * 3600
 
     token_id = f"CTK-{uuid4().hex[:10].upper()}"
-    allowed_prefs = ["accept_early", "keep_promised", "reschedule"]
+    allowed_prefs = ["accept_early", "keep_promised", "reschedule", "change_address"]
     raw_token = _sign_confirmation_claims(
         {
             "typ": "cust_confirm",
@@ -309,7 +316,9 @@ def get_confirmation_prompt(db: Session, token: str) -> dict:
         "proposed_early_date": token_row.proposed_early_date or today,
         "max_reschedule_date": max_resched,
         "sla_deadline": shipment.sla_deadline,
-        "allowed_preferences": list(token_row.allowed_preferences or ["accept_early", "keep_promised", "reschedule"]),
+        "allowed_preferences": list(
+            token_row.allowed_preferences or ["accept_early", "keep_promised", "reschedule", "change_address"]
+        ),
         "expires_at": token_row.expires_at,
         "status": "pending",
     }
@@ -321,6 +330,8 @@ def apply_customer_confirmation_response(
     *,
     preference: str,
     requested_date: date | None = None,
+    requested_address: str | None = None,
+    requested_pincode: str | None = None,
     proposed_early_date: date | None = None,
     channel: str,
     actor: str,
@@ -328,7 +339,7 @@ def apply_customer_confirmation_response(
     source: str,
     extra_audit_details: dict | None = None,
 ) -> dict:
-    """Record customer preference as an input to SmartLM's decision engine without bypassing hard gates."""
+    """Record customer preference or Address A->B request into SmartLM's decision engine without bypassing hard gates."""
     if shipment.lifecycle_state in DISPATCHED_STATES:
         raise HTTPException(
             status_code=409,
@@ -344,7 +355,23 @@ def apply_customer_confirmation_response(
     max_hold_limit = today + timedelta(days=settings.max_hold_days)
     hard_locked = shipment.lifecycle_state in {"HELD", "DISPATCH_BLOCKED"}
 
-    if clean_pref == "reschedule":
+    clean_req_addr: str | None = None
+    clean_req_pin: str | None = None
+
+    if clean_pref == "change_address":
+        clean_req_addr = (requested_address or "").strip()
+        if len(clean_req_addr) < 5:
+            raise HTTPException(
+                status_code=400,
+                detail="requested_address (at least 5 characters) is required when preference is 'change_address'",
+            )
+        pin_digits = re.sub(r"\D", "", requested_pincode or "")
+        if requested_pincode and len(pin_digits) < 4:
+            raise HTTPException(status_code=400, detail="requested_pincode must contain a valid postal/pin code")
+        clean_req_pin = pin_digits[:12] if pin_digits else None
+        recorded_response = "address_change"
+        effective_req_date = requested_date
+    elif clean_pref == "reschedule":
         if requested_date is None:
             raise HTTPException(
                 status_code=400,
@@ -381,12 +408,50 @@ def apply_customer_confirmation_response(
         "preference": clean_pref,
         "recorded_response": recorded_response,
         "requested_date": effective_req_date.isoformat() if effective_req_date else None,
+        "requested_pincode": clean_req_pin,
         "hard_locked_before": hard_locked,
     }
     if extra_audit_details:
         audit_details.update(extra_audit_details)
 
-    if clean_pref == "accept_early":
+    if clean_pref == "change_address":
+        orig_pin = (shipment.customer.pincode if shipment.customer else "") or ""
+        addr_status = (
+            "hub_transfer_required"
+            if (clean_req_pin and orig_pin and clean_req_pin[:3] != orig_pin[:3])
+            else "pending_reroute"
+        )
+        shipment.confirmed_delivery_date = None
+        shipment.requested_address = clean_req_addr
+        shipment.requested_pincode = clean_req_pin
+        shipment.address_change_status = addr_status
+        audit_details["address_change_status"] = addr_status
+        if not hard_locked and shipment.lifecycle_state in {
+            "AT_HUB",
+            "CUSTOMER_CONFIRMED",
+            "CUSTOMER_RESCHEDULED",
+        }:
+            transition_shipment(
+                db,
+                shipment,
+                "AWAITING_CONFIRMATION",
+                actor=actor,
+                reason=note_clean
+                or f"Customer requested delivery at alternate Address B ({clean_req_pin or 'same PIN'}) via {source}",
+                action="CUSTOMER_ADDRESS_CHANGE_REQUESTED",
+                details=audit_details,
+            )
+        else:
+            record_audit(
+                db,
+                actor=actor,
+                supervisor_action="CUSTOMER_ADDRESS_CHANGE_REQUESTED",
+                shipment_id=shipment.shipment_id,
+                override_reason=note_clean
+                or f"Customer requested Address B ({clean_req_pin or 'same PIN'}) via {source}",
+                details=audit_details,
+            )
+    elif clean_pref == "accept_early":
         shipment.confirmed_delivery_date = effective_req_date
         if not hard_locked and shipment.lifecycle_state in {"AT_HUB", "AWAITING_CONFIRMATION", "CUSTOMER_RESCHEDULED"}:
             transition_shipment(
@@ -523,6 +588,11 @@ def apply_customer_confirmation_response(
             f"Preference recorded; SmartLM decision engine retains operational gate "
             f"({eval_out['action']}) prior to dispatch authorization."
         )
+    elif clean_pref == "change_address":
+        msg = (
+            f"Address change recorded ({shipment.address_change_status}); "
+            f"hub operations notified before route dispatch."
+        )
     elif clean_pref == "accept_early":
         msg = "Thank you — your preference is recorded for today's SmartLM dispatch evaluation."
     elif clean_pref == "keep_promised":
@@ -539,6 +609,9 @@ def apply_customer_confirmation_response(
         "preference": clean_pref,
         "recorded_response": recorded_response,
         "requested_date": effective_req_date,
+        "requested_address": getattr(shipment, "requested_address", None),
+        "requested_pincode": getattr(shipment, "requested_pincode", None),
+        "address_change_status": getattr(shipment, "address_change_status", "none") or "none",
         "shipment_state": shipment.lifecycle_state,
         "decision_engine_action": eval_out["action"],
         "hard_gate_active": hard_gate_active,
@@ -552,6 +625,8 @@ def submit_confirmation_link(
     *,
     preference: str,
     requested_date: date | None = None,
+    requested_address: str | None = None,
+    requested_pincode: str | None = None,
     note: str | None = None,
 ) -> dict:
     """Verify single-use signed confirmation link, record preference, and trigger engine evaluation."""
@@ -570,6 +645,8 @@ def submit_confirmation_link(
         shipment,
         preference=preference,
         requested_date=requested_date,
+        requested_address=requested_address,
+        requested_pincode=requested_pincode,
         proposed_early_date=token_row.proposed_early_date,
         channel=token_row.channel,
         actor=f"customer_link:{token_row.token_id}",
@@ -583,6 +660,75 @@ def submit_confirmation_link(
     token_row.requested_date = result["requested_date"]
     db.commit()
     return result
+
+
+def auto_issue_confirmation_links(
+    db: Session,
+    *,
+    channel: str = "whatsapp",
+    ttl_hours: int | None = None,
+    limit: int = 25,
+    include_heavy: bool = True,
+    include_high_rto: bool = True,
+    include_early: bool = True,
+    base_url: str | None = None,
+    actor: str = "auto_scheduler",
+) -> dict:
+    """Automatically generate confirmation links for active unconfirmed heavy, high-RTO, and unconfirmed early shipments."""
+    today = get_today()
+    now_utc = utc_now_naive()
+    snapshots = evaluate_active_shipments_snapshot(db, mode="hybrid")
+
+    active_token_ship_ids = {
+        row[0]
+        for row in db.query(CustomerConfirmationToken.shipment_id)
+        .filter(
+            CustomerConfirmationToken.used_at.is_(None),
+            CustomerConfirmationToken.revoked_at.is_(None),
+            CustomerConfirmationToken.expires_at > now_utc,
+        )
+        .all()
+    }
+
+    issued: list[dict] = []
+    skipped = 0
+    for s, ev in snapshots:
+        if len(issued) >= limit:
+            break
+        if s.lifecycle_state in {"HELD", "CUSTOMER_CONFIRMED", *DISPATCHED_STATES}:
+            skipped += 1
+            continue
+        if s.shipment_id in active_token_ship_ids:
+            skipped += 1
+            continue
+
+        heavy_flag = include_heavy and is_heavy_shipment(s)
+        high_rto_flag = include_high_rto and ev.get("rto_risk_tier") == "high"
+        early_flag = (
+            include_early
+            and s.promised_date > today
+            and s.customer is not None
+            and s.customer.accepts_early_delivery == "unknown"
+        )
+        if not (heavy_flag or high_rto_flag or early_flag) and ev.get("action") != "CONFIRM_CUSTOMER":
+            continue
+
+        link = create_confirmation_link(
+            db,
+            shipment_id=s.shipment_id,
+            channel=channel,
+            actor=actor,
+            ttl_hours=ttl_hours,
+            base_url=base_url,
+            revoke_previous=False,
+        )
+        issued.append(link)
+
+    return {
+        "issued_count": len(issued),
+        "skipped_count": skipped,
+        "links": issued,
+    }
 
 
 def verify_and_process_customer_webhook(
@@ -692,6 +838,8 @@ def verify_and_process_customer_webhook(
         shipment,
         preference=parsed_payload.preference,
         requested_date=parsed_payload.requested_date,
+        requested_address=parsed_payload.requested_address,
+        requested_pincode=parsed_payload.requested_pincode,
         channel=parsed_payload.channel,
         actor=f"webhook:{delivery_id}"[:120],
         note=parsed_payload.note,
